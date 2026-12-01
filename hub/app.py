@@ -330,6 +330,27 @@ def detect_gw2_dir() -> Path | None:
     return None
 
 
+# SHA-256 of the GW2-TR v0.12.0 proxy shipped in assets/version.dll.
+_LEGACY_PROXY_SHA256 = "01852c7ceb334ea0c116739d294706c60dcd5fb91b9e7b8b6ca902a82d4f309e"
+
+
+def _remove_owned_legacy_proxy(game_dir: Path, install_state: state_mod.InstallState) -> bool:
+    """Remove version.dll after verifying its bytes identify a GW2-TR proxy."""
+    proxy = game_dir / "version.dll"
+    data = install_state.load()
+    files = data.get("files") or {}
+    recorded = files.get("version.dll")
+    removed = False
+    if not proxy.is_symlink() and proxy.is_file():
+        if manifest_mod.sha256_file(proxy) in (_LEGACY_PROXY_SHA256, recorded):
+            proxy.unlink()
+            removed = True
+    if "version.dll" in files:
+        del files["version.dll"]
+        install_state.save(data)
+    return removed
+
+
 class HubAPI:
     def __init__(self) -> None:
         self._window = None
@@ -731,20 +752,12 @@ class HubAPI:
             logs.append(f"BEKLENMEYEN HATA [{current_comp}]: {exc}")
             return {"ok": False, "failed_component": current_comp, "logs": logs, "status": self.get_status()}
 
-        # Clean up legacy early-boot version.dll proxy if no longer part of manifest
-        manifest_ids = {c.id for c in m.components}
-        if "loader.version_proxy" not in manifest_ids:
-            legacy_ver = self._game_dir / "version.dll"
-            if legacy_ver.is_file():
-                try:
-                    legacy_ver.unlink(missing_ok=True)
-                    logs.append("Eski version.dll proxy dosyası temizlendi (font enjektörü artık yalnızca Nexus üzerinden çalışır).")
-                except OSError:
-                    pass
-            st_data = st.load()
-            if "version.dll" in (st_data.get("files") or {}):
-                st_data["files"].pop("version.dll", None)
-                st.save(st_data)
+        if all(c.id != "loader.version_proxy" for c in m.components):
+            try:
+                if _remove_owned_legacy_proxy(self._game_dir, st):
+                    logs.append("Eski GW2-TR version.dll proxy dosyası kaldırıldı.")
+            except OSError as e:
+                logs.append(f"version.dll temizlenirken uyarı: {e}")
 
         # Post-install configuration & preservation
         addons_dir = self._game_dir / "addons"
@@ -1055,14 +1068,12 @@ class HubAPI:
                 logs.append(f"turkish_font.dll silinirken uyarı: {e}")
         (addons_dir / "turkish_font.disabled").unlink(missing_ok=True)
 
-        # 5. Remove version.dll (proxy hook)
-        version_dll = self._game_dir / "version.dll"
-        if version_dll.is_file():
-            try:
-                version_dll.unlink(missing_ok=True)
-                logs.append("version.dll kaldırıldı.")
-            except Exception as e:
-                logs.append(f"version.dll silinirken uyarı: {e}")
+        # 5. Remove the legacy GW2-TR proxy if it belongs to this mod.
+        try:
+            if _remove_owned_legacy_proxy(self._game_dir, state_mod.InstallState()):
+                logs.append("Eski GW2-TR version.dll proxy dosyası kaldırıldı.")
+        except OSError as e:
+            logs.append(f"version.dll kaldırılırken uyarı: {e}")
 
         # 6. Clean up Nexus AddonConfig.json entries for our mods
         cfg_path = addons_dir / "Nexus" / "AddonConfig.json"

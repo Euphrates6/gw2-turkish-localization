@@ -845,6 +845,41 @@ def test_settings_toml_table_merge_and_addon_reenable() -> None:
     print("[PASS] 17. settings.toml [active_module] table merge / duplicate self-heal & AddonConfig flag reset")
 
 
+def test_legacy_proxy_ownership() -> None:
+    import hashlib
+    import tempfile
+    from unittest.mock import patch
+
+    from hub import app as hub_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        state = hub_app.state_mod.InstallState(root / "state")
+        proxy = root / "version.dll"
+        proxy.write_bytes(b"another mod")
+        assert not hub_app._remove_owned_legacy_proxy(root, state)
+        assert proxy.read_bytes() == b"another mod"
+
+        owned = b"previous GW2-TR proxy"
+        digest = hashlib.sha256(owned).hexdigest()
+        state.save({"files": {"version.dll": digest}})
+        assert not hub_app._remove_owned_legacy_proxy(root, state)
+        assert proxy.read_bytes() == b"another mod"
+        assert "version.dll" not in state.load()["files"]
+
+        state.save({"files": {"version.dll": digest}})
+        proxy.write_bytes(owned)
+        assert hub_app._remove_owned_legacy_proxy(root, state)
+        assert not proxy.exists()
+        assert "version.dll" not in state.load()["files"]
+
+        proxy.write_bytes(owned)
+        with patch.object(hub_app, "_LEGACY_PROXY_SHA256", digest):
+            assert hub_app._remove_owned_legacy_proxy(root, state)
+        assert not proxy.exists()
+    print("[PASS] 18. Legacy proxy cleanup preserves third-party DLLs and removes verified GW2-TR proxies")
+
+
 if __name__ == "__main__":
     test_turkish_only_and_case()
     test_font_injector_6_char_fallback()
@@ -861,4 +896,5 @@ if __name__ == "__main__":
     test_downloader_zip_security_and_atomic_rollback()
     test_fresh_config_empty_patch_guard_and_corrupt_json_backup()
     test_settings_toml_table_merge_and_addon_reenable()
-    print("\nALL 15 TEST SUITES (17 CHECKS) PASSED SUCCESSFULLY!")
+    test_legacy_proxy_ownership()
+    print("\nALL 16 TEST SUITES (18 CHECKS) PASSED SUCCESSFULLY!")
