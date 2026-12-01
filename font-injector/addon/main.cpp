@@ -22,17 +22,24 @@ struct AtlasEntry {
     uint32_t size;
 };
 
-static std::unordered_map<uint32_t, AtlasEntry> g_atlases;
+static std::unordered_map<uint32_t, std::vector<AtlasEntry>> g_atlases;
 static std::vector<uint8_t> g_diskAtlasBlob;
 static const uint8_t* g_activeBlobPtr = nullptr;
 static size_t g_activeBlobSize = 0;
 static SRWLOCK g_atlasLock = SRWLOCK_INIT;
 static std::atomic<bool> g_unloading{false};
 
-// Function pointer typedef for FileArchive::ReadFile
-typedef void* (*FnFileArchive_ReadFile)(void* pArchive, uint32_t fileId, uint8_t flags, uint32_t* pOutLen, void* pExtra);
-static std::atomic<FnFileArchive_ReadFile> s_orig_ReadFile{nullptr};
-static void* s_target_ReadFile = nullptr;
+// Function pointer typedef for FileHandle::GetFileData (0xDC1140)
+typedef void* (*FnGetFileData)(void* pHandle, uint32_t* pOutLen);
+static std::atomic<FnGetFileData> s_orig_GetFileData{nullptr};
+static void* s_target_GetFileData = nullptr;
+
+// Preserve native Gw2.dat atlases that already contain full Turkish glyphs (439870, 439878, 439886)
+// or are shared with Latin-1 (439957).
+static bool ShouldPreserveNativeAtlas(uint32_t fileId)
+{
+    return fileId == 439870 || fileId == 439878 || fileId == 439886 || fileId == 439957;
+}
 
 // Helper to check if a file exists
 static bool FileExistsA(const char* path)
@@ -68,47 +75,72 @@ static bool IsEarlyBootHookActive()
     return false;
 }
 
-// Detour implementation
-void* Detour_ReadFile(void* pArchive, uint32_t fileId, uint8_t flags, uint32_t* pOutLen, void* pExtra)
+// Detour implementation for FileHandle::GetFileData
+void* Detour_GetFileData(void* pHandle, uint32_t* pOutLen)
 {
-    FnFileArchive_ReadFile origFn = s_orig_ReadFile.load(std::memory_order_acquire);
-    if (!g_unloading.load(std::memory_order_acquire))
-    {
-        AtlasEntry foundEntry = { nullptr, 0 };
-        AcquireSRWLockShared(&g_atlasLock);
-        auto it = g_atlases.find(fileId);
-        if (it != g_atlases.end()) {
-            foundEntry = it->second;
-        }
-        ReleaseSRWLockShared(&g_atlasLock);
+    FnGetFileData origFn = s_orig_GetFileData.load(std::memory_order_acquire);
+    void* origRet = origFn ? origFn(pHandle, pOutLen) : nullptr;
 
-        if (foundEntry.data)
-        {
-            uint32_t origLen = 0;
-            if (origFn) {
-                origFn(pArchive, fileId, flags, &origLen, pExtra);
-            }
-
-            if (pOutLen) {
-                *pOutLen = foundEntry.size;
-            }
-
-            if (pArchive) {
-                *(uint32_t*)((char*)pArchive + 0x98) = foundEntry.size;
-                *(uint32_t*)((char*)pArchive + 0xF4) = foundEntry.size;
-            }
-
-            return (void*)foundEntry.data;
-        }
+    if (g_unloading.load(std::memory_order_acquire) || !pHandle || !origRet || !pOutLen || *pOutLen == 0) {
+        return origRet;
     }
 
-    return origFn ? origFn(pArchive, fileId, flags, pOutLen, pExtra) : nullptr;
+    uintptr_t pBuf = *(const uintptr_t*)((const char*)pHandle + 0x10);
+    if (pBuf <= 0x10000) {
+        return origRet;
+    }
+
+    uint32_t fileId = *(const uint32_t*)((const char*)pBuf + 0x14);
+    if (ShouldPreserveNativeAtlas(fileId)) {
+        return origRet;
+    }
+
+    AtlasEntry chosen = { nullptr, 0 };
+    uint32_t origLen = *pOutLen;
+
+    AcquireSRWLockShared(&g_atlasLock);
+    auto it = g_atlases.find(fileId);
+    if (it != g_atlases.end() && !it->second.empty()) {
+        const auto& variants = it->second;
+        chosen = variants.back();
+        if (variants.size() > 1 && origLen >= 4) {
+            const uint8_t* origBytes = (const uint8_t*)origRet;
+            bool exact = false;
+            for (const auto& v : variants) {
+                if (v.size >= 4 && memcmp(v.data, origBytes, 4) == 0) {
+                    chosen = v;
+                    exact = true;
+                    break;
+                }
+            }
+            if (!exact) {
+                int64_t bestDiff = INT64_MAX;
+                for (const auto& v : variants) {
+                    int64_t diff = (int64_t)v.size - (int64_t)origLen;
+                    if (diff < 0) diff = -diff;
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        chosen = v;
+                    }
+                }
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_atlasLock);
+
+    if (chosen.data) {
+        *pOutLen = chosen.size;
+        return (void*)chosen.data;
+    }
+
+    return origRet;
 }
 
 // Pattern scanner helper with authoritative mapped image bounds (K32GetModuleInformation)
 static uintptr_t FindPattern(HMODULE hMod, const unsigned char* pattern, const char* mask, size_t patternLen)
 {
     if (!hMod) return 0;
+    uintptr_t result = 0;
 
     MODULEINFO modInfo = {};
     if (!K32GetModuleInformation(GetCurrentProcess(), hMod, &modInfo, sizeof(modInfo))) {
@@ -152,12 +184,15 @@ static uintptr_t FindPattern(HMODULE hMod, const unsigned char* pattern, const c
                     }
                 }
                 if (found) {
-                    return (uintptr_t)(base + j);
+                    if (result != 0) {
+                        return 0; // Fail-closed on ambiguous multiple matches
+                    }
+                    result = (uintptr_t)(base + j);
                 }
             }
         }
     }
-    return 0;
+    return result;
 }
 
 // Load atlases from memory blob
@@ -177,7 +212,7 @@ static bool ParseAtlasBlob(const uint8_t* blob, size_t blobSize)
         offset += 8;
 
         if (offset + length > blobSize) break;
-        g_atlases[fileId] = { blob + offset, length };
+        g_atlases[fileId].push_back({ blob + offset, length });
         offset += length;
     }
 
@@ -260,51 +295,41 @@ void AddonLoad(AddonAPI_t* aAPI)
     }
 
     const unsigned char pattern[] = {
-        0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57,
-        0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40,
-        0x8B, 0xFA, 0x48, 0x8B, 0xE9
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30,
+        0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9, 0x48, 0x85, 0xC9, 0x75, 0x00,
+        0x41, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
+        0xF6, 0x43, 0x28, 0x01, 0x75, 0x00
     };
-    const char mask[] = "xxxxxxxxxxxxxxxxxxxxx";
+    const char mask[] = "xxxxxxxxxxxxxxxxxxxx?xx????xxx????xxx????x????xxxxx?";
+    static_assert(sizeof(mask) - 1 == sizeof(pattern), "pattern/mask length mismatch");
 
     HMODULE hGw2 = GetModuleHandleA(NULL);
     uintptr_t targetAddr = FindPattern(hGw2, pattern, mask, sizeof(pattern));
 
-    if (!targetAddr && hGw2) {
-        uintptr_t fallback = (uintptr_t)hGw2 + 0xDBDDD0;
-        MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery((LPCVOID)fallback, &mbi, sizeof(mbi)) &&
-            (mbi.State == MEM_COMMIT) &&
-            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-        {
-            if (memcmp((const void*)fallback, pattern, sizeof(pattern)) == 0) {
-                targetAddr = fallback;
-            }
-        }
-    }
-
     if (!targetAddr) {
-        APIDefs->Log(LOGL_CRITICAL, "TurkishFont", "ERROR: Could not resolve FileArchive::ReadFile signature in Gw2-64.exe!");
+        APIDefs->Log(LOGL_CRITICAL, "TurkishFont", "ERROR: Could not resolve unique FileHandle::GetFileData signature in Gw2-64.exe!");
         return;
     }
 
-    s_target_ReadFile = (void*)targetAddr;
+    s_target_GetFileData = (void*)targetAddr;
 
     if (APIDefs->MinHook_Create && APIDefs->MinHook_Enable)
     {
-        FnFileArchive_ReadFile origTrampoline = nullptr;
+        FnGetFileData origTrampoline = nullptr;
         EMHStatus status = APIDefs->MinHook_Create(
-            s_target_ReadFile,
-            (LPVOID)Detour_ReadFile,
+            s_target_GetFileData,
+            (LPVOID)Detour_GetFileData,
             (LPVOID*)&origTrampoline
         );
 
         if (status == MH_OK)
         {
-            s_orig_ReadFile.store(origTrampoline, std::memory_order_release);
-            status = APIDefs->MinHook_Enable(s_target_ReadFile);
+            s_orig_GetFileData.store(origTrampoline, std::memory_order_release);
+            status = APIDefs->MinHook_Enable(s_target_GetFileData);
             if (status == MH_OK) {
                 char msg[128];
-                snprintf(msg, sizeof(msg), "SUCCESS: FileArchive::ReadFile hooked at 0x%p (%zu Turkish font atlas entries ready)", s_target_ReadFile, g_atlases.size());
+                snprintf(msg, sizeof(msg), "SUCCESS: FileHandle::GetFileData hooked at 0x%p (%zu Turkish font atlas IDs ready)", s_target_GetFileData, g_atlases.size());
                 APIDefs->Log(LOGL_INFO, "TurkishFont", msg);
                 return;
             }
@@ -320,21 +345,21 @@ void AddonUnload()
 {
     g_unloading.store(true, std::memory_order_release);
 
-    if (APIDefs && s_target_ReadFile)
+    if (APIDefs && s_target_GetFileData)
     {
         if (APIDefs->MinHook_Disable) {
-            APIDefs->MinHook_Disable(s_target_ReadFile);
+            APIDefs->MinHook_Disable(s_target_GetFileData);
         }
         if (APIDefs->MinHook_Remove) {
-            APIDefs->MinHook_Remove(s_target_ReadFile);
+            APIDefs->MinHook_Remove(s_target_GetFileData);
         }
         Sleep(50);
         APIDefs->Log(LOGL_INFO, "TurkishFont", "Addon unloaded, hook removed.");
     }
 
     AcquireSRWLockExclusive(&g_atlasLock);
-    s_target_ReadFile = nullptr;
-    s_orig_ReadFile.store(nullptr, std::memory_order_release);
+    s_target_GetFileData = nullptr;
+    s_orig_GetFileData.store(nullptr, std::memory_order_release);
     g_atlases.clear();
     g_diskAtlasBlob.clear();
     g_activeBlobPtr = nullptr;
@@ -346,7 +371,7 @@ static AddonDefinition_t AddonDef = {
     ADDON_SIGNATURE,
     NEXUS_API_VERSION,
     ADDON_NAME,
-    { 1, 2, 0, 0 },
+    { 1, 3, 0, 0 },
     ADDON_AUTHOR,
     ADDON_DESCRIPTION,
     AddonLoad,

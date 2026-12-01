@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from version import VERSION  # noqa: E402
 
 CANONICAL_ATLAS = ROOT / "font-injector" / "turkish_atlases.bin"
-PINNED_ATLAS_SHA256 = "3ec02b7751a9243a3c1981d6cac0a1dda0bd7915222de4b3a079ab6ce76bc0a0"
+PINNED_ATLAS_SHA256 = "bd3dbca0200ddefc7931d48cd0ceaf9d6847cfaa08cf6166aba689c021323ac2"
 
 
 def run(cmd: list[str], cwd: Path = ROOT) -> None:
