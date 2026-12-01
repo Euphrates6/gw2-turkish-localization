@@ -7,7 +7,7 @@
 [![Game](https://img.shields.io/badge/Game-Guild%20Wars%202-red)](https://www.guildwars2.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue)]()
 [![Framework](https://img.shields.io/badge/Addon%20Loader-Raidcore%20Nexus-orange)](https://raidcore.gg/Nexus)
-[![Release](https://img.shields.io/badge/Release-v0.13.3-brightgreen)](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Euphrates6/gw2-turkish-localization?label=Release)](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-gray)](LICENSE)
 
 An open-source mod project for Guild Wars 2 providing an offline neural machine translation engine, in-memory font injection for Turkish characters, and a desktop mod management hub.
@@ -39,7 +39,8 @@ After installation, translation runs **fully offline**.
 
 ### Updating & Uninstalling
 
-* **Updating:** The Hub checks for updates on launch and displays a banner when a new version is available. Close the game before updating; only changed components are downloaded, and your settings, custom glossary, and cache are preserved.
+* **Update game components:** Close the game and click **BİLEŞENLERİ GÜNCELLE** (Update Components) in the v0.13.x Hub. The Hub downloads missing or changed components and preserves your settings, custom glossary, and cache.
+* **Update the Hub application:** Download `GW2_TR_Hub.zip` from the [latest release](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest) and extract it into a new folder. Start here if you use the v0.12.0 Hub.
 * **Uninstalling:** Use the **MODU KALDIR** *(Uninstall)* button inside the Hub (`Gw2.dat` is never modified; the mod folder is removed). Backups of files overwritten during updates are stored under `%LOCALAPPDATA%\GW2_TR_Hub\backups`.
 
 ### Troubleshooting
@@ -76,6 +77,8 @@ python test_protocol.py
 python build_all.py
 python tools/assemble_manual_zip.py
 ```
+
+[Release packaging and atlas rebuild](docs/RELEASING.md)
 
 ---
 

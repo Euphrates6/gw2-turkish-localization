@@ -7,7 +7,7 @@
 [![Game](https://img.shields.io/badge/Game-Guild%20Wars%202-red)](https://www.guildwars2.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue)]()
 [![Framework](https://img.shields.io/badge/Addon%20Loader-Raidcore%20Nexus-orange)](https://raidcore.gg/Nexus)
-[![Release](https://img.shields.io/badge/Release-v0.13.3-brightgreen)](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Euphrates6/gw2-turkish-localization?label=Release)](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-gray)](LICENSE)
 
 Guild Wars 2 için yerel (çevrimdışı) sinirsel çeviri motoru, bellek üzerinden Türkçe font desteği ve mod yönetim arayüzü sağlayan açık kaynaklı bir eklenti projesidir.
@@ -39,7 +39,8 @@ Kurulum sonrası çeviri **tamamen çevrimdışı** çalışır.
 
 ### Güncelleme ve Kaldırma
 
-* **Güncelleme:** Yeni sürüm çıktığında Hub açılışta üstte bildirim gösterir. Oyunu kapatıp güncelleyin; yalnızca değişen bileşenler indirilir. Kişisel ayarlarınız, sözlüğünüz ve önbelleğiniz korunur.
+* **Oyun bileşenlerini güncelleme:** Oyunu kapatın. v0.13.x Hub’da **BİLEŞENLERİ GÜNCELLE** düğmesine basın. Yalnızca eksik veya değişmiş bileşenler indirilir. Ayarlarınız, özel sözlüğünüz ve önbelleğiniz korunur.
+* **Hub uygulamasını güncelleme:** [Son sürümden](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest) `GW2_TR_Hub.zip` dosyasını indirip yeni bir klasöre çıkartın. v0.12.0 Hub kullanıyorsanız önce bu adımı yapın.
 * **Kaldırma:** Hub içindeki **MODU KALDIR** butonunu kullanın (`Gw2.dat` oyun dosyalarına dokunulmaz; modül klasörü temizlenir). Güncelleme sırasında üzerine yazılan dosyaların yedekleri `%LOCALAPPDATA%\GW2_TR_Hub\backups` altında tutulur.
 
 ### Sorun Giderme
@@ -76,6 +77,8 @@ python test_protocol.py
 python build_all.py
 python tools/assemble_manual_zip.py
 ```
+
+[Yayın ve atlas yeniden üretimi](docs/RELEASING.md)
 
 ---
 

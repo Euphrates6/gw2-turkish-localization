@@ -161,7 +161,7 @@ def build_hub_exe(*, bundle_assets: bool = False) -> Path:
     return hub_zip
 
 
-def assemble_release(*, reuse_from: Path | None = None) -> Path:
+def assemble_release(*, reuse_from: Path | None = None, reuse_font: bool = False) -> Path:
     """Assembles release_v{VERSION}/ with all 5 manifest assets + Hub ZIP + manifest.json.
     When `reuse_from` is provided, unchanged heavy assets (Local_Translator_TR.exe,
     opus-mt-en-tr-ct2.zip, d3d11.dll, text_translator.dll) are copied byte-for-byte from
@@ -177,10 +177,16 @@ def assemble_release(*, reuse_from: Path | None = None) -> Path:
                 return cand
         return built_path
 
+    font_dll = ROOT / "font-injector" / "addon" / "turkish_font.dll"
+    if reuse_font:
+        if reuse_from is None:
+            raise SystemExit("ERROR: --reuse-font requires --reuse-from")
+        font_dll = reuse_from / "turkish_font.dll"
+
     copies = [
         (ROOT / "dist" / "GW2_TR_Hub.zip", rel_dir / "GW2_TR_Hub.zip"),
         (_pick("Local_Translator_TR.exe", ROOT / "dist" / "Local_Translator_TR.exe"), rel_dir / "Local_Translator_TR.exe"),
-        (ROOT / "font-injector" / "addon" / "turkish_font.dll", rel_dir / "turkish_font.dll"),
+        (font_dll, rel_dir / "turkish_font.dll"),
         (_pick("d3d11.dll", ROOT / "assets" / "d3d11.dll"), rel_dir / "d3d11.dll"),
         (_pick("text_translator.dll", ROOT / "assets" / "addons" / "text_translator.dll"), rel_dir / "text_translator.dll"),
     ]
@@ -216,7 +222,10 @@ def main() -> int:
     parser.add_argument("--legacy-proxy", action="store_true", help="Also build deprecated Rust version.dll proxy")
     parser.add_argument("--release", action="store_true", help="Assemble release_v{VERSION}/ and generate manifest.json")
     parser.add_argument("--reuse-from", type=Path, default=None, help="Reuse unchanged heavy assets (engine/model/third-party DLLs) from a previous release directory")
+    parser.add_argument("--reuse-font", action="store_true", help="Reuse the released font DLL when publishing Hub-only changes")
     args = parser.parse_args()
+    if args.reuse_font and (not args.release or args.reuse_from is None or args.dll_only):
+        parser.error("--reuse-font requires --release and --reuse-from")
 
     if args.dll_only:
         build_font_injector_dll()
@@ -225,7 +234,8 @@ def main() -> int:
         return 0
 
     if not args.hub_only:
-        build_font_injector_dll()
+        if not args.reuse_font:
+            build_font_injector_dll()
         if args.legacy_proxy:
             build_legacy_proxy_dll()
         if args.reuse_from is None or not (args.reuse_from / "Local_Translator_TR.exe").is_file():
@@ -234,7 +244,7 @@ def main() -> int:
     build_hub_exe(bundle_assets=args.bundled)
 
     if args.release:
-        assemble_release(reuse_from=args.reuse_from)
+        assemble_release(reuse_from=args.reuse_from, reuse_font=args.reuse_font)
     return 0
 
 
