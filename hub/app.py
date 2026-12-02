@@ -648,7 +648,6 @@ class HubAPI:
                     local_state=st,
                     toggles={
                         "font_injector": bool(cfg.get("font_injector", True)),
-                        "dialogue_refresh": bool(cfg.get("dialogue_refresh", False)),
                     },
                 )
                 result["plan_summary"] = {
@@ -721,7 +720,6 @@ class HubAPI:
                 local_state=st.load(),
                 toggles={
                     "font_injector": bool(cfg.get("font_injector", True)),
-                    "dialogue_refresh": bool(cfg.get("dialogue_refresh", False)),
                 },
             )
             logs.append(
@@ -802,8 +800,7 @@ class HubAPI:
         self._write_contributor(author, sk)
         self._update_addon_config(NEXUS_SIG_TEXT_TRANSLATOR, "Text Translator", True)
         self._update_addon_config(NEXUS_SIG_TURKISH_FONT, "GW2 Turkish Font Injector", bool(cfg.get("font_injector", True)))
-        if (self._game_dir / "addons" / "dialogue_refresh.dll").is_file() or bool(cfg.get("dialogue_refresh", False)):
-            self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", bool(cfg.get("dialogue_refresh", False)))
+        self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", True)
         kb = self._read_keybind()
         self.set_keybind(kb)
         sync_res = self.sync_cache_characters()
@@ -1008,8 +1005,7 @@ class HubAPI:
         # 6. Enable addons in Nexus AddonConfig.json & ensure ALT+T keybind in InputBinds.json
         self._update_addon_config(NEXUS_SIG_TEXT_TRANSLATOR, "Text Translator", True)
         self._update_addon_config(NEXUS_SIG_TURKISH_FONT, "GW2 Turkish Font Injector", bool(cfg.get("font_injector", True)))
-        if (self._game_dir / "addons" / "dialogue_refresh.dll").is_file() or bool(cfg.get("dialogue_refresh", False)):
-            self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", bool(cfg.get("dialogue_refresh", False)))
+        self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", True)
         kb = self._read_keybind()
         self.set_keybind(kb)
         logs.append(f"Oyun içi çeviri kısayolu [{kb['label']}] olarak ayarlandı.")

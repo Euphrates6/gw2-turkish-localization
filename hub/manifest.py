@@ -288,8 +288,7 @@ def plan_update(
     total_bytes = 0
 
     for comp in manifest.components:
-        default_enabled = comp.toggle != "dialogue_refresh"
-        if comp.toggle and not toggles.get(comp.toggle, default_enabled):
+        if comp.toggle and not toggles.get(comp.toggle, True):
             for fspec in comp.files:
                 skip.append((comp, fspec, "disabled"))
             continue

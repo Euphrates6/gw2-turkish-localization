@@ -1000,7 +1000,7 @@ def test_placeholder_retry_and_partial_english_purge() -> None:
     print("[PASS] 19. Placeholder QZ00QZ/retry, Channel.cancel, SQLite lock-safe purge (315900 regression)")
 
 
-def test_dialogue_refresh_manifest_default_off_and_uninstall() -> None:
+def test_dialogue_refresh_manifest_required_and_uninstall() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         gw2_dir = tmp_path / "gw2"
@@ -1019,7 +1019,7 @@ def test_dialogue_refresh_manifest_default_off_and_uninstall() -> None:
             encoding="utf-8",
         )
 
-        # 1. dialogue_refresh toggle defaults to False when omitted from toggles
+        # 1. dialogue_refresh is required (always enabled without toggle)
         import manifest as manifest_mod
         m = manifest_mod.validate_schema({
             "schema_version": 1,
@@ -1027,21 +1027,17 @@ def test_dialogue_refresh_manifest_default_off_and_uninstall() -> None:
             "base_url": f"https://github.com/{lt.GITHUB_REPO}/releases/download/v0.13.7/",
             "components": {
                 "addon.dialogue_refresh": {
-                    "label": "NPC Diyalog Yenileme (Deneysel)",
+                    "label": "NPC Diyalog Yenileme",
                     "target": "game",
                     "order": 32,
-                    "required": False,
-                    "toggle": "dialogue_refresh",
+                    "required": True,
                     "files": [{"path": "addons/dialogue_refresh.dll", "asset": "dialogue_refresh.dll", "sha256": "a" * 64, "size": 4}],
                 }
             },
         })
         plan_default = manifest_mod.plan_update(m, gw2_dir, local_state={}, toggles={})
-        assert len(plan_default.download) == 0
-        assert any(c.id == "addon.dialogue_refresh" and r == "disabled" for c, _, r in plan_default.skip)
-
-        plan_on = manifest_mod.plan_update(m, gw2_dir, local_state={}, toggles={"dialogue_refresh": True})
-        assert len(plan_on.download) == 1
+        assert len(plan_default.download) == 1
+        assert plan_default.download[0].component.id == "addon.dialogue_refresh"
 
         # 2. uninstall_mod removes dialogue_refresh.dll and its AddonConfig entry while preserving ArcDPS
         api = hub_app.HubAPI()
@@ -1052,7 +1048,7 @@ def test_dialogue_refresh_manifest_default_off_and_uninstall() -> None:
         remaining = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert len(remaining) == 1 and remaining[0]["Name"] == "ArcDPS"
 
-    print("[PASS] 20. Dialogue Refresh default-off manifest toggle & clean uninstall")
+    print("[PASS] 20. Dialogue Refresh required manifest install & clean uninstall")
 
 
 if __name__ == "__main__":
@@ -1073,5 +1069,5 @@ if __name__ == "__main__":
     test_settings_toml_table_merge_and_addon_reenable()
     test_legacy_proxy_ownership()
     test_placeholder_retry_and_partial_english_purge()
-    test_dialogue_refresh_manifest_default_off_and_uninstall()
+    test_dialogue_refresh_manifest_required_and_uninstall()
     print("\nALL 18 TEST SUITES (20 CHECKS) PASSED SUCCESSFULLY!")
