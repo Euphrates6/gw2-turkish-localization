@@ -1,8 +1,10 @@
+import queue
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -18,12 +20,27 @@ def send_msg(proc, payload: bytes):
     proc.stdin.flush()
 
 
-def read_msg(proc):
-    head = proc.stdout.read(4)
-    if not head:
-        return None
-    (size,) = struct.unpack("<I", head)
-    return proc.stdout.read(size)
+def read_msg(proc, timeout: float = 15.0):
+    q: queue.Queue[bytes | None] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        try:
+            head = proc.stdout.read(4)
+            if not head or len(head) < 4:
+                q.put(None)
+                return
+            (size,) = struct.unpack("<I", head)
+            data = proc.stdout.read(size)
+            q.put(data if data and len(data) == size else None)
+        except Exception:
+            q.put(None)
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    try:
+        return q.get(timeout=timeout)
+    except queue.Empty as exc:
+        raise TimeoutError(f"Timed out waiting {timeout}s for IPC message") from exc
 
 
 def main():
@@ -59,6 +76,8 @@ def main():
             cache_key = handshake[14:14+str_len].decode("utf-8")
             print(f"Handshake received: proto={proto}, src_lang={src_lang}, res_ver={res_ver}, cache_key={cache_key}")
             assert proto == 2
+            assert src_lang == 0
+            assert res_ver >= 1
             assert cache_key == "tr"
 
             # 2. Send test game strings
@@ -73,21 +92,26 @@ def main():
                 print(f"Sending [{key}]: {text}")
                 send_msg(proc, msg)
 
-            # 3. Read responses (must receive all replies)
-            received = 0
+            # 3. Read responses (must receive all replies with matching key, hash, and content)
+            answers: dict[int, tuple[int, str]] = {}
             for _ in range(len(test_cases)):
                 resp = read_msg(proc)
                 if not resp:
                     print("Missing response from lt_module!")
                     return 1
                 kind = resp[0]
-                if kind == 0:
-                    key, h = struct.unpack_from("<IQ", resp, 1)
-                    n = struct.unpack_from("<H", resp, 13)[0]
-                    translated = resp[15:15+n].decode("utf-8", "replace")
-                    print(f"Received answer for [{key}]: {translated}")
-                    received += 1
-            assert received == len(test_cases), f"Expected {len(test_cases)} replies, got {received}"
+                assert kind == 0, f"Unexpected non-text response kind={kind}"
+                key, h = struct.unpack_from("<IQ", resp, 1)
+                n = struct.unpack_from("<H", resp, 13)[0]
+                translated = resp[15:15+n].decode("utf-8", "replace")
+                print(f"Received answer for [{key}]: {translated}")
+                answers[key] = (h, translated)
+            assert set(answers.keys()) == {1001, 1002, 1003}, answers
+            for key, h, _ in test_cases:
+                assert answers[key][0] == h, f"Hash mismatch for key {key}"
+            assert answers[1001][1].startswith("[TR] "), answers[1001]
+            assert "Waypoint" in answers[1002][1], answers[1002]
+            assert answers[1003][1] == "Queensdale", answers[1003]
         finally:
             proc.terminate()
             proc.wait(timeout=5)

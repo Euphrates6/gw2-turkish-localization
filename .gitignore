@@ -33,6 +33,8 @@ font-injector/**/*.dll
 font-injector/addon/turkish_atlases.bin
 font-injector/loader/turkish_atlases.bin
 font-injector/**/*.res
+dialogue-refresh/*.dll
+dialogue-refresh/*.res
 
 # User state
 .gw2_tr_hub.json

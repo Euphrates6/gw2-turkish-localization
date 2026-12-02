@@ -54,7 +54,8 @@ def atomic_install_file(
     raise PermissionError(f"could not replace {dst}: {last_err}") from last_err
 
 
-def _rollback(applied_records: list[tuple[Path, Path | None]]) -> None:
+def _rollback(applied_records: list[tuple[Path, Path | None]]) -> list[str]:
+    errors: list[str] = []
     for dst, bak in reversed(applied_records):
         try:
             if bak and bak.is_file():
@@ -63,8 +64,9 @@ def _rollback(applied_records: list[tuple[Path, Path | None]]) -> None:
                 os.replace(tmp, dst)
             elif dst.is_file():
                 dst.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            errors.append(f"{dst.name}: {exc}")
+    return errors
 
 
 def apply_plan(
@@ -117,7 +119,19 @@ def apply_plan(
                 rel_key = item.dest.resolve().relative_to(game_resolved).as_posix().lower()
                 new_files[rel_key] = item.file.sha256
     except Exception as exc:
-        _rollback(applied_records)
+        rb_errors = _rollback(applied_records)
+        if rb_errors:
+            state.write_journal({
+                "version": plan.version,
+                "backup_dir": str(backup_dir),
+                "items": [item.component.id for item in plan.download],
+                "status": "rollback_failed",
+                "errors": rb_errors,
+            })
+            raise ApplyError(
+                f"Güncelleme uygulanamadı ve bazı dosyalar geri alınamadı ({'; '.join(rb_errors)}): {exc}"
+            ) from exc
+        state.commit_journal()
         raise ApplyError(f"Güncelleme uygulanamadı ve geri alındı: {exc}") from exc
 
     state.save({"version": plan.version, "files": new_files})

@@ -14,13 +14,34 @@ An open-source mod project for Guild Wars 2 providing an offline neural machine 
 
 ---
 
+## In-Game Screenshots
+
+| NPC Dialogue | Story Journal |
+| :---: | :---: |
+| ![NPC Dialogue](assets/screenshots/dialogue.jpg) | ![Story Journal](assets/screenshots/story_journal.jpg) |
+| **In-Game Mail** | **Hero & Achievements** |
+| ![In-Game Mail](assets/screenshots/mail.jpg) | ![Hero & Achievements](assets/screenshots/achievements.jpg) |
+
+---
+
 ## Components
 
-The project consists of three core components:
+The project consists of four core components:
 
-* **Mod Manager (`GW2_TR_Hub.zip`):** Detects game installations, downloads and verifies Raidcore Nexus (`d3d11.dll`), the local translation engine, language model, and font injector via SHA-256 manifest, and applies incremental updates.
+* **Mod Manager (`GW2_TR_Hub.zip`):** Detects game installations, downloads and verifies Raidcore Nexus (`d3d11.dll`), the local translation engine, language model, font injector, and dialogue refresher via SHA-256 manifest, and applies incremental updates.
 * **Turkish Font Injector (`turkish_font.dll`):** Injects Turkish character rendering (`ç, ğ, ı, ö, ş, ü`) into game memory (RAM) at runtime without altering game data files (`Gw2.dat`).
-* **Local Translation Engine (`Local_Translator_TR.exe`):** Runs locally offline via CTranslate2 and OPUS-MT models. Item names, map locations, and gameplay attributes (stats, boons, conditions) are preserved in English for wiki and community compatibility, while dialogues and quest text are translated into Turkish.
+* **NPC Dialogue Refresher (`dialogue_refresh.dll`):** Automatically refreshes first-encounter NPC speech bubbles and NPC chatbox lines once offline translation finishes, without touching player chat. Fails closed safely if a GW2 game patch changes signatures.
+* **Local Translation Engine (`Local_Translator_TR.exe`):** Runs locally offline via CTranslate2 and OPUS-MT models.
+
+---
+
+## What Is / Isn't Translated? (Scope)
+
+* **Translated:** Story and NPC dialogues, quest text, UI/menu text, NPC speech bubbles, and NPC chatbox lines.
+* **Not Translated / Out of Scope:**
+  * **Player chat:** Messages sent by other players are intentionally untouched.
+  * **Voiceovers and cinematic subtitles (`GmcDialog`):** Audio is untouched; cutscene subtitles are not yet supported.
+  * **Item, location, and attribute names (default):** Item names, map/region names, and gameplay terms (`stats / boons / conditions`) stay in English by default for wiki and economy compatibility (toggleable in Hub).
 
 ---
 
@@ -28,11 +49,15 @@ The project consists of three core components:
 
 > **Short version:** Download `GW2_TR_Hub.zip` → extract → close game → **TÜMÜNÜ KUR / GÜNCELLE** → launch game → **`ALT+T`**
 
-1. Download **`GW2_TR_Hub.zip`** (~14 MB) from [Releases](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest) and extract it into a folder *(do not launch directly from inside the ZIP)*.
+1. Download **`GW2_TR_Hub.zip`** (~14 MB) from [Releases](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest). Before extracting, you can verify it against the release SHA-256 table in PowerShell:
+   ```powershell
+   Get-FileHash .\GW2_TR_Hub.zip -Algorithm SHA256
+   ```
+   Then extract it into a folder *(do not launch directly from inside the ZIP)*.
 2. **Close Guild Wars 2** and run `GW2_TR_Hub/GW2_TR_Hub.exe`.
-   *(If Windows SmartScreen shows "Unknown publisher", click **More info → Run anyway**.)*
+   *(Because these open-source binaries do not carry a commercial code-signing certificate, Windows SmartScreen may show "Unknown publisher"; after verifying the release SHA-256 digest, click **More info → Run anyway**.)*
 3. The Hub detects your game folder automatically (if not, select the folder containing `Gw2-64.exe`).
-4. Click **"TÜMÜNÜ KUR / GÜNCELLE"** *(Install All / Update)*. The first install downloads the translation engine and offline model (~310 MB) once with SHA-256 verification.
+4. Click **"TÜMÜNÜ KUR / GÜNCELLE"** *(Install All / Update)*. The first install downloads ~312 MB once with SHA-256 verification: `Local_Translator_TR.exe` (~227 MB embedded offline engine) + `opus-mt-en-tr-ct2.zip` (~64 MB OPUS-MT model) + Nexus and addon DLLs (~21 MB).
 5. Launch the game and press **`ALT+T`** to toggle translation on/off.
 
 After installation, translation runs **fully offline**.
@@ -41,7 +66,7 @@ After installation, translation runs **fully offline**.
 
 * **Update game components:** Close the game and click **BİLEŞENLERİ GÜNCELLE** (Update Components) in the v0.13.x Hub. The Hub downloads missing or changed components and preserves your settings, custom glossary, and cache.
 * **Update the Hub application:** Download `GW2_TR_Hub.zip` from the [latest release](https://github.com/Euphrates6/gw2-turkish-localization/releases/latest) and extract it into a new folder. Start here if you use the v0.12.0 Hub.
-* **Uninstalling:** Use the **MODU KALDIR** *(Uninstall)* button inside the Hub (`Gw2.dat` is never modified; the mod folder is removed). Backups of files overwritten during updates are stored under `%LOCALAPPDATA%\GW2_TR_Hub\backups`.
+* **Uninstalling:** Use the **MODU KALDIR** *(Uninstall)* button inside the Hub (`Gw2.dat` is never modified; mod binaries are removed while preserving your personal `glossary_tr.json`, `cache.db`, and `config.json`, as well as `text_translator.dll` if other Text Translator modules are present). Backups of files overwritten during updates are stored under `%LOCALAPPDATA%\GW2_TR_Hub\backups`.
 
 ### Troubleshooting
 
@@ -50,7 +75,9 @@ After installation, translation runs **fully offline**.
 | "You don't have any translation modules installed" | Click **Reload Modules** in Text Translator; if that does not resolve it, run **TÜMÜNÜ KUR / GÜNCELLE** again in the Hub. |
 | Translation not showing | Make sure translation is toggled on with **`ALT+T`** and the backend is set to `offline` in the Hub. |
 | Turkish characters (`ş, ğ, İ, ı`) broken | Verify `turkish_font.dll` is enabled in Nexus and `addons/turkish_font.disabled` does not exist. |
-| Install interrupted | Close the game completely and re-run **TÜMÜNÜ KUR / GÜNCELLE** in the Hub (or **Uninstall** → clean install). |
+| First-encounter NPC bubbles do not refresh after a GW2 patch | `dialogue_refresh.dll` disables itself instead of crashing if signatures change; wait for an updated release or check `addons/Nexus/Nexus.log`. |
+| Windows SmartScreen / Defender warning | Unsigned PyInstaller EXEs and runtime hook DLLs can trigger reputation/heuristic warnings. Verify hashes against the Release SHA-256 table and exclude your install folder if needed. |
+| Install interrupted | Close the game completely and re-run **TÜMÜNÜ KUR / GÜNCELLE** in the Hub (local disk hashes are verified and repaired automatically). |
 
 ---
 
@@ -84,7 +111,7 @@ python tools/assemble_manual_zip.py
 
 ## Contributing
 
-Bug reports, glossary (`TR/glossary_tr.json`) improvements, and Pull Requests are welcome:
+For bug reports, please open an issue on [GitHub Issues](https://github.com/Euphrates6/gw2-turkish-localization/issues) with your GW2 build, GW2-TR version, and `addons/Nexus/Nexus.log` or Hub logs. Glossary (`TR/glossary_tr.json`) improvements and Pull Requests are welcome:
 
 1. Fork the repository and create a branch (`git checkout -b fix/description`).
 2. Run the test suite after your changes (`python test_gw2_tr.py` and `python test_protocol.py`).
@@ -92,10 +119,10 @@ Bug reports, glossary (`TR/glossary_tr.json`) improvements, and Pull Requests ar
 
 ---
 
-## Privacy & Terms of Service
+## Privacy, Ban Risk & Terms of Service
 
 * **Privacy:** The translation engine runs locally (**offline**) by default; game text is never uploaded (`map_upload.py` is disabled). Text is only sent externally if you explicitly configure a cloud backend. Optional background glossary/patch checks query GitHub (disable with `"auto_update": false` in `TR/config.json`).
-* **ArenaNet ToS Notice:** This project uses the third-party Raidcore Nexus addon loader and runtime in-memory (RAM) font injection. It does not modify `Gw2.dat` or provide gameplay advantages, but as with all third-party addons, **use at your own risk**.
+* **Is there a ban risk? (ArenaNet ToS):** This project does not automate gameplay, act as a bot, provide competitive advantages, or modify `Gw2.dat`. However, as with any third-party tool using runtime memory hooks, final discretion rests with ArenaNet ([Third-Party Programs Policy](https://help.guildwars2.com/hc/en-us/articles/360013625034-Policy-Third-Party-Programs)); **use at your own risk.**
 
 ---
 
@@ -107,6 +134,7 @@ Bug reports, glossary (`TR/glossary_tr.json`) improvements, and Pull Requests ar
 * **[nourlie](https://github.com/nourlie)**: [GlyphCore](https://github.com/nourlie/GlyphCore) project for `Gw2.dat` AFNT font chunk analysis and memory injection research.
 * **[morluto](https://github.com/morluto)**: [REA (Reverse Engineering Assistant)](https://github.com/morluto/rea) reverse-engineering tools.
 * **[Raidcore Team](https://raidcore.gg/Nexus)**: The Nexus D3D11 Addon Framework for Guild Wars 2.
+* **[TsudaKageyu / MinHook](https://github.com/TsudaKageyu/minhook)**: Minimalistic x64 API hooking library (via Nexus MinHook API; BSD-2-Clause).
 * **[Helsinki-NLP](https://github.com/Helsinki-NLP)** & **[OpenNMT CTranslate2](https://github.com/OpenNMT/CTranslate2)**: Offline neural machine translation framework and OPUS-MT models.
 
 ---

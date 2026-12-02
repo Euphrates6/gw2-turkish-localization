@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -358,6 +359,14 @@ class HubAPI:
         self._res_dir = resource_root()
         self._state_file = Path.home() / ".gw2_tr_hub.json"
         self._game_dir: Path | None = self._load_saved_dir() or detect_gw2_dir()
+        self._install_lock = threading.Lock()
+        self._install_progress: dict = {
+            "active": False,
+            "percent": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "current_label": "",
+        }
 
     def _load_saved_dir(self) -> Path | None:
         if self._state_file.is_file():
@@ -499,7 +508,7 @@ class HubAPI:
             pass
         return default_kb
 
-    def _update_addon_config(self, sig: int, name: str, loaded: bool) -> None:
+    def _update_addon_config(self, sig: int, name: str, loaded: bool, *, respect_permanent_disable: bool = False) -> None:
         if not self._game_dir:
             return
         cfg_path = self._game_dir / "addons" / "Nexus" / "AddonConfig.json"
@@ -521,11 +530,13 @@ class HubAPI:
         found = False
         for item in items:
             if isinstance(item, dict) and item.get("Signature") == sig:
+                found = True
+                if loaded and respect_permanent_disable and item.get("IsPermanentlyDisabled"):
+                    continue
                 item["IsLoaded"] = loaded
                 if loaded:
                     item["IsDisabledUntilUpdate"] = False
                     item["IsPermanentlyDisabled"] = False
-                found = True
         if not found:
             items.append({
                 "AllowUpdates": True,
@@ -559,6 +570,9 @@ class HubAPI:
     # ------------------------------------------------------------------ #
     # Public API Methods called from JavaScript
     # ------------------------------------------------------------------ #
+    def get_install_progress(self) -> dict:
+        return dict(self._install_progress)
+
     def get_status(self) -> dict:
         cfg = self._read_tr_config()
         author, show_keys = self._read_contributor()
@@ -707,12 +721,20 @@ class HubAPI:
                 "logs": [f"HATA: Önce {', '.join(blockers)} kapatılmalı. Dosya kilitleri nedeniyle güncelleme iptal edildi."],
                 "status": self.get_status(),
             }
+        if not self._install_lock.acquire(blocking=False):
+            return {"ok": False, "logs": ["BİLGİ: Kurulum veya güncelleme zaten devam ediyor."], "status": self.get_status()}
 
         logs: list[str] = []
         cfg = self._read_tr_config()
         st = state_mod.InstallState(state_root)
         current_comp = "manifest"
         try:
+            pending = st.pending_journal()
+            if pending:
+                logs.append(
+                    f"UYARI: Önceki tamamlanmamış güncelleme günlüğü bulundu ({pending.get('status', 'unknown')}); "
+                    "disk dosyaları SHA-256 ile doğrulanıp onarılacak."
+                )
             m = manifest_mod.fetch_manifest(manifest_url, timeout=10.0)
             plan = manifest_mod.plan_update(
                 m,
@@ -721,23 +743,49 @@ class HubAPI:
                 toggles={
                     "font_injector": bool(cfg.get("font_injector", True)),
                 },
+                verify_disk_hash=True,
             )
             logs.append(
                 f"Manifest v{m.version} doğrulandı: {len(plan.download)} bileşen indirilecek "
                 f"({plan.total_bytes / (1024 * 1024):.1f} MB), {len(plan.skip)} bileşen güncel/atlandı."
             )
 
+            total_dl_bytes = max(0, int(plan.total_bytes))
+            self._install_progress = {
+                "active": True,
+                "percent": 0,
+                "downloaded_bytes": 0,
+                "total_bytes": total_dl_bytes,
+                "current_label": "",
+            }
+            done_bytes = 0
             staged: dict[str, Path] = {}
             for item in plan.download:
                 current_comp = f"{item.component.id} ({item.file.path})"
                 logs.append(f"İndiriliyor: {item.component.label} ({item.file.size / (1024 * 1024):.1f} MB)...")
+                base_offset = done_bytes
+                comp_label = item.component.label
+
+                def _on_prog(got: int, _exp: int, *, _base: int = base_offset, _lbl: str = comp_label) -> None:
+                    cur = _base + got
+                    pct = min(100, int(cur * 100 / total_dl_bytes)) if total_dl_bytes > 0 else 0
+                    self._install_progress = {
+                        "active": True,
+                        "percent": pct,
+                        "downloaded_bytes": cur,
+                        "total_bytes": total_dl_bytes,
+                        "current_label": _lbl,
+                    }
+
                 staged[item.file.sha256] = downloader_mod.download_verified(
                     item.url,
                     item.file.sha256,
                     item.file.size,
                     st.downloads_dir,
                     validate=item.file.validate,
+                    on_progress=_on_prog,
                 )
+                done_bytes += item.file.size
 
             current_comp = "apply_plan"
             mid_blockers = process_guard.blocking_processes(extra_names=m.block_if_running)
@@ -756,6 +804,9 @@ class HubAPI:
         except Exception as exc:
             logs.append(f"BEKLENMEYEN HATA [{current_comp}]: {exc}")
             return {"ok": False, "failed_component": current_comp, "logs": logs, "status": self.get_status()}
+        finally:
+            self._install_progress["active"] = False
+            self._install_lock.release()
 
         if all(c.id != "loader.version_proxy" for c in m.components):
             try:
@@ -800,7 +851,8 @@ class HubAPI:
         self._write_contributor(author, sk)
         self._update_addon_config(NEXUS_SIG_TEXT_TRANSLATOR, "Text Translator", True)
         self._update_addon_config(NEXUS_SIG_TURKISH_FONT, "GW2 Turkish Font Injector", bool(cfg.get("font_injector", True)))
-        self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", True)
+        if (self._game_dir / "addons" / "dialogue_refresh.dll").is_file():
+            self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", True, respect_permanent_disable=True)
         kb = self._read_keybind()
         self.set_keybind(kb)
         sync_res = self.sync_cache_characters()
@@ -925,6 +977,21 @@ class HubAPI:
             disabled_marker.write_text("disabled\n", encoding="utf-8")
             logs.append("GW2 Turkish Font Injector KAPALI (6 Harf İngilizce Modu: S, G, I, i).")
 
+        # 3b. Dialogue Refresh Addon (dialogue_refresh.dll)
+        dr_candidates = [
+            self._res_dir / "assets" / "addons" / "dialogue_refresh.dll",
+            ROOT_DIR / "dialogue-refresh" / "dialogue_refresh.dll",
+        ]
+        dr_src = next((c for c in dr_candidates if c.is_file()), None)
+        if dr_src:
+            try:
+                _safe_copy_with_backup(dr_src, addons_dir / "dialogue_refresh.dll")
+                logs.append("NPC Diyalog Yenileme eklentisi (dialogue_refresh.dll) kuruldu/güncellendi.")
+            except PermissionError as exc:
+                msg = f"HATA: dialogue_refresh.dll güncellenemedi (dosya kilitli: {exc}). Oyunu kapatıp tekrar deneyin."
+                errors.append(msg)
+                logs.append(msg)
+
         # 4. Module directory & settings.toml (safe merge, preserving existing user settings)
         tt_cfg_dir = addons_dir / "text_translator"
         mod_dir = tt_cfg_dir / "modules" / "local_translator_tr"
@@ -1005,7 +1072,8 @@ class HubAPI:
         # 6. Enable addons in Nexus AddonConfig.json & ensure ALT+T keybind in InputBinds.json
         self._update_addon_config(NEXUS_SIG_TEXT_TRANSLATOR, "Text Translator", True)
         self._update_addon_config(NEXUS_SIG_TURKISH_FONT, "GW2 Turkish Font Injector", bool(cfg.get("font_injector", True)))
-        self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", True)
+        if (addons_dir / "dialogue_refresh.dll").is_file():
+            self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", True, respect_permanent_disable=True)
         kb = self._read_keybind()
         self.set_keybind(kb)
         logs.append(f"Oyun içi çeviri kısayolu [{kb['label']}] olarak ayarlandı.")
@@ -1019,16 +1087,16 @@ class HubAPI:
 
     def uninstall_mod(self, remove_nexus: bool = False) -> dict:
         """Safely uninstalls Guild Wars 2 Turkish Localization mod files.
-        Preserves other Nexus addons (e.g. ArcDPS) and d3d11.dll unless remove_nexus=True."""
+        Preserves user glossary/cache/settings, sibling Text Translator modules, and other Nexus addons."""
         if not self._game_dir:
             return {"ok": False, "message": "Guild Wars 2 klasörü bulunamadı."}
 
-        logs = []
+        logs: list[str] = []
+        errors: list[str] = []
         addons_dir = self._game_dir / "addons"
 
         # 1. Terminate any running Local_Translator_TR process
         try:
-            import subprocess
             subprocess.run(
                 ["taskkill", "/F", "/IM", "Local_Translator_TR.exe", "/T"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
@@ -1036,60 +1104,110 @@ class HubAPI:
         except Exception:
             pass
 
-        # 2. Remove local_translator_tr module directory
-        tt_mod_dir = addons_dir / "text_translator" / "modules" / "local_translator_tr"
-        if tt_mod_dir.is_dir():
-            try:
-                shutil.rmtree(tt_mod_dir, ignore_errors=True)
-                logs.append("Local Translator TR modülü silindi.")
-            except Exception as e:
-                logs.append(f"Modül silinirken uyarı: {e}")
-
-        # If text_translator has no other modules, clean up or remove empty folder
+        # 2. Remove installed binaries/scripts/model in local_translator_tr while preserving user data
         tt_dir = addons_dir / "text_translator"
-        if tt_dir.is_dir():
-            modules_dir = tt_dir / "modules"
-            if modules_dir.is_dir() and not any(modules_dir.iterdir()):
+        modules_dir = tt_dir / "modules"
+        tt_mod_dir = modules_dir / "local_translator_tr"
+        if tt_mod_dir.is_dir():
+            for name in ("Local_Translator_TR.exe", "module.toml", "VERSION", "glossary_tr.default.json"):
+                fp = tt_mod_dir / name
+                if fp.is_file():
+                    try:
+                        fp.unlink()
+                    except OSError as e:
+                        errors.append(f"{name}: {e}")
+                        logs.append(f"HATA: {name} silinemedi: {e}")
+            for py_file in tt_mod_dir.glob("*.py"):
                 try:
-                    shutil.rmtree(tt_dir, ignore_errors=True)
-                    logs.append("Text Translator yapılandırma dizini temizlendi.")
-                except Exception:
-                    pass
+                    py_file.unlink()
+                except OSError as e:
+                    errors.append(f"{py_file.name}: {e}")
+            pycache = tt_mod_dir / "__pycache__"
+            if pycache.is_dir():
+                try:
+                    shutil.rmtree(pycache)
+                except OSError as e:
+                    errors.append(f"__pycache__: {e}")
+            tr_model_dir = tt_mod_dir / "TR" / "model"
+            if tr_model_dir.is_dir():
+                try:
+                    shutil.rmtree(tr_model_dir)
+                except OSError as e:
+                    errors.append(f"TR/model: {e}")
+                    logs.append(f"HATA: TR/model silinemedi: {e}")
 
-        # 3. Remove text_translator.dll
-        tt_dll = addons_dir / "text_translator.dll"
-        if tt_dll.is_file():
+            tr_dir = tt_mod_dir / "TR"
+            if tr_dir.is_dir() and not any(tr_dir.iterdir()):
+                try:
+                    tr_dir.rmdir()
+                except OSError:
+                    pass
+            if tt_mod_dir.is_dir():
+                if not any(tt_mod_dir.iterdir()):
+                    try:
+                        tt_mod_dir.rmdir()
+                        logs.append("Local Translator TR modülü kaldırıldı.")
+                    except OSError as e:
+                        errors.append(f"local_translator_tr: {e}")
+                else:
+                    logs.append("Kişisel çeviri önbelleği, sözlük ve ayarlar korundu.")
+
+        has_other_modules = modules_dir.is_dir() and any(
+            d.is_dir() and d.name.lower() != "local_translator_tr" for d in modules_dir.iterdir()
+        )
+        if not has_other_modules and modules_dir.is_dir() and not any(modules_dir.iterdir()):
             try:
-                tt_dll.unlink(missing_ok=True)
+                modules_dir.rmdir()
+                for leftover in ("settings.toml", "settings.toml.bak"):
+                    lf = tt_dir / leftover
+                    if lf.is_file():
+                        lf.unlink(missing_ok=True)
+                if not any(tt_dir.iterdir()):
+                    tt_dir.rmdir()
+                    logs.append("Text Translator yapılandırma dizini temizlendi.")
+            except OSError as e:
+                logs.append(f"Text Translator dizini temizlenirken uyarı: {e}")
+
+        # 3. Remove text_translator.dll only when no sibling modules remain
+        tt_dll = addons_dir / "text_translator.dll"
+        if has_other_modules:
+            logs.append("Diğer Text Translator modülleri bulunduğu için text_translator.dll korundu.")
+        elif tt_dll.is_file():
+            try:
+                tt_dll.unlink()
                 logs.append("text_translator.dll kaldırıldı.")
-            except Exception as e:
-                logs.append(f"text_translator.dll silinirken uyarı: {e}")
+            except OSError as e:
+                errors.append(f"text_translator.dll: {e}")
+                logs.append(f"HATA: text_translator.dll silinemedi: {e}")
 
         # 4. Remove turkish_font.dll and marker
         font_dll = addons_dir / "turkish_font.dll"
         if font_dll.is_file():
             try:
-                font_dll.unlink(missing_ok=True)
+                font_dll.unlink()
                 logs.append("turkish_font.dll kaldırıldı.")
-            except Exception as e:
-                logs.append(f"turkish_font.dll silinirken uyarı: {e}")
+            except OSError as e:
+                errors.append(f"turkish_font.dll: {e}")
+                logs.append(f"HATA: turkish_font.dll silinemedi: {e}")
         (addons_dir / "turkish_font.disabled").unlink(missing_ok=True)
 
         # 4b. Remove dialogue_refresh.dll
         dr_dll = addons_dir / "dialogue_refresh.dll"
         if dr_dll.is_file():
             try:
-                dr_dll.unlink(missing_ok=True)
+                dr_dll.unlink()
                 logs.append("dialogue_refresh.dll kaldırıldı.")
-            except Exception as e:
-                logs.append(f"dialogue_refresh.dll silinirken uyarı: {e}")
+            except OSError as e:
+                errors.append(f"dialogue_refresh.dll: {e}")
+                logs.append(f"HATA: dialogue_refresh.dll silinemedi: {e}")
 
         # 5. Remove the legacy GW2-TR proxy if it belongs to this mod.
         try:
             if _remove_owned_legacy_proxy(self._game_dir, state_mod.InstallState()):
                 logs.append("Eski GW2-TR version.dll proxy dosyası kaldırıldı.")
         except OSError as e:
-            logs.append(f"version.dll kaldırılırken uyarı: {e}")
+            errors.append(f"version.dll: {e}")
+            logs.append(f"HATA: version.dll kaldırılamadı: {e}")
 
         # 6. Clean up Nexus AddonConfig.json entries for our mods
         cfg_path = addons_dir / "Nexus" / "AddonConfig.json"
@@ -1105,24 +1223,32 @@ class HubAPI:
                     ]
                     cfg_path.write_text(json.dumps(filtered, ensure_ascii=False, indent=2), encoding="utf-8")
                     logs.append("Nexus eklenti kayıtları temizlendi.")
-            except Exception:
-                pass
+            except Exception as e:
+                logs.append(f"AddonConfig.json güncellenirken uyarı: {e}")
 
         # 7. Optionally remove d3d11.dll if requested
         if remove_nexus:
             d3d11 = self._game_dir / "d3d11.dll"
             if d3d11.is_file():
                 try:
-                    d3d11.unlink(missing_ok=True)
+                    d3d11.unlink()
                     logs.append("Raidcore Nexus (d3d11.dll) kaldırıldı.")
-                except Exception as e:
-                    logs.append(f"d3d11.dll silinirken uyarı: {e}")
+                except OSError as e:
+                    errors.append(f"d3d11.dll: {e}")
+                    logs.append(f"HATA: d3d11.dll silinemedi: {e}")
 
+        ok = len(errors) == 0
+        msg = (
+            "Guild Wars 2 Türkçe yama bileşenleri kaldırıldı (kişisel sözlük, önbellek ve ayarlar korundu)."
+            if ok
+            else f"Kısmi kaldırma tamamlandı, bazı dosyalar silinemedi ({len(errors)} hata)."
+        )
         return {
-            "ok": True,
-            "message": "Guild Wars 2 Türkçe yama bileşenleri başarıyla kaldırıldı.",
+            "ok": ok,
+            "errors": errors,
+            "message": msg,
             "logs": logs,
-            "status": self.get_status()
+            "status": self.get_status(),
         }
 
     def toggle_mod(self, mod_id: str, enabled: bool) -> dict:

@@ -1043,23 +1043,52 @@
             }
         }
 
-        async function installAll() {
-            const btn = document.getElementById("btn-install-all-label");
-            btn.textContent = "KURULUYOR...";
-            addLog("*", "Kurulum ve yapılandırma başlatıldı...");
-            const res = await apiCall("install_all");
-            btn.textContent = "TÜMÜNÜ KUR / GÜNCELLE";
-            if (res) {
-                if (res.blocking_processes && res.blocking_processes.length) {
-                    showProcessBlockModal(res.blocking_processes, installAll);
+        function setInstallBusy(busy) {
+            ["btn-install-all", "btn-uninstall-mod", "btn-update-components"].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) {
+                    el.disabled = busy;
+                    el.classList.toggle("opacity-60", busy);
+                    el.classList.toggle("cursor-not-allowed", busy);
                 }
-                if (res.logs) res.logs.forEach(l => addLog(res.ok ? "+" : "!", l));
-                if (res.status) renderState(res.status);
+            });
+        }
+
+        function startInstallProgressPoll(labelEl) {
+            return setInterval(async () => {
+                const prog = await apiCall("get_install_progress");
+                if (prog && prog.active && prog.total_bytes > 0 && labelEl) {
+                    const dlMb = (prog.downloaded_bytes / (1024 * 1024)).toFixed(0);
+                    const totMb = (prog.total_bytes / (1024 * 1024)).toFixed(0);
+                    labelEl.textContent = `İNDİRİLİYOR %${prog.percent} (${dlMb}/${totMb} MB)`;
+                }
+            }, 400);
+        }
+
+        async function installAll() {
+            const btnLabel = document.getElementById("btn-install-all-label");
+            setInstallBusy(true);
+            btnLabel.textContent = "KURULUYOR...";
+            addLog("*", "Kurulum ve yapılandırma başlatıldı...");
+            const timer = startInstallProgressPoll(btnLabel);
+            try {
+                const res = await apiCall("install_all");
+                if (res) {
+                    if (res.blocking_processes && res.blocking_processes.length) {
+                        showProcessBlockModal(res.blocking_processes, installAll);
+                    }
+                    if (res.logs) res.logs.forEach(l => addLog(res.ok ? "+" : "!", l));
+                    if (res.status) renderState(res.status);
+                }
+            } finally {
+                clearInterval(timer);
+                btnLabel.textContent = "TÜMÜNÜ KUR / GÜNCELLE";
+                setInstallBusy(false);
             }
         }
 
         async function uninstallMod() {
-            if (!confirm("Guild Wars 2 Türkçe yama bileşenleri (Çeviri motoru, Font enjektörü ve modüller) kaldırılacaktır.\n\nEmin misiniz?")) {
+            if (!confirm("Guild Wars 2 Türkçe yama bileşenleri (Çeviri motoru, Font enjektörü ve modüller) kaldırılacaktır.\n\nKişisel sözlüğünüz (glossary_tr.json), çeviri önbelleğiniz (cache.db) ve ayarlarınız korunacaktır.\n\nEmin misiniz?")) {
                 return;
             }
             addLog("*", "Yüklü Türkçe yama bileşenleri kaldırılıyor...");
@@ -1374,23 +1403,24 @@
 
         async function installFromManifestUI() {
             const btn = document.getElementById("btn-update-components");
-            if (btn) {
-                btn.disabled = true;
-                btn.textContent = "GÜNCELLENİYOR...";
-            }
+            setInstallBusy(true);
+            if (btn) btn.textContent = "GÜNCELLENİYOR...";
             addLog("*", "Artımlı manifest güncellemesi başlatılıyor...");
-            const res = await apiCall("install_from_manifest");
-            if (btn) {
-                btn.disabled = false;
-                btn.innerHTML = `<i class="ph ph-arrows-clockwise"></i> BİLEŞENLERİ GÜNCELLE`;
-            }
-            if (res) {
-                if (res.blocking_processes && res.blocking_processes.length) {
-                    showProcessBlockModal(res.blocking_processes, installFromManifestUI);
+            const timer = startInstallProgressPoll(btn);
+            try {
+                const res = await apiCall("install_from_manifest");
+                if (res) {
+                    if (res.blocking_processes && res.blocking_processes.length) {
+                        showProcessBlockModal(res.blocking_processes, installFromManifestUI);
+                    }
+                    if (res.logs) res.logs.forEach(l => addLog(res.ok ? "+" : "!", l));
+                    if (res.status) renderState(res.status);
+                    if (res.ok) await checkForUpdates();
                 }
-                if (res.logs) res.logs.forEach(l => addLog(res.ok ? "+" : "!", l));
-                if (res.status) renderState(res.status);
-                if (res.ok) await checkForUpdates();
+            } finally {
+                clearInterval(timer);
+                if (btn) btn.innerHTML = `<i class="ph ph-arrows-clockwise"></i> BİLEŞENLERİ GÜNCELLE`;
+                setInstallBusy(false);
             }
         }
 

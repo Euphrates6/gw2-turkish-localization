@@ -50,6 +50,29 @@ jobs:
         run: |
           python -c "import sys; from pathlib import Path; sys.path.insert(0,'src'); sys.path.insert(0,'hub'); import downloader; [assert_ok := (downloader.validate_pe_file(Path(p)), print(p, 'PE OK:', Path(p).stat().st_size, 'bytes')) for p in ('font-injector/addon/turkish_font.dll', 'dialogue-refresh/dialogue_refresh.dll')]; assert all(downloader.validate_pe_file(Path(p)) for p in ('font-injector/addon/turkish_font.dll', 'dialogue-refresh/dialogue_refresh.dll'))"
 
+      - name: Verify build_manifest.py and verify_release.py with 6 components
+        shell: pwsh
+        run: |
+          @'
+          import shutil, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+          ver = Path('VERSION').read_text(encoding='utf-8').strip()
+          with tempfile.TemporaryDirectory() as tmp:
+              d = Path(tmp)
+              shutil.copy2('font-injector/addon/turkish_font.dll', d / 'turkish_font.dll')
+              shutil.copy2('dialogue-refresh/dialogue_refresh.dll', d / 'dialogue_refresh.dll')
+              pe = b'MZ' + b'\x00' * 0x3a + (0x80).to_bytes(4, 'little') + b'\x00' * (0x80 - 0x40) + b'PE\x00\x00' + b'\x00' * 256
+              for name in ('d3d11.dll', 'Local_Translator_TR.exe', 'text_translator.dll'):
+                  (d / name).write_bytes(pe)
+              with zipfile.ZipFile(d / 'opus-mt-en-tr-ct2.zip', 'w') as zf:
+                  zf.writestr('model.bin', b'stub')
+              with zipfile.ZipFile(d / 'GW2_TR_Hub.zip', 'w') as zf:
+                  zf.writestr('GW2_TR_Hub/GW2_TR_Hub.exe', pe)
+                  zf.writestr('GW2_TR_Hub/_internal/VERSION', ver)
+              subprocess.check_call([sys.executable, 'tools/build_manifest.py', '--assets-dir', str(d), '--version', ver])
+              subprocess.check_call([sys.executable, 'tools/verify_release.py', str(d), f'v{ver}'])
+          '@ | python -
+
       - name: Stage canonical atlas and verify legacy Rust loader (cargo check --locked)
         shell: pwsh
         run: |

@@ -523,12 +523,13 @@ class Dispatcher:
             if tr_text is None:
                 msgs.append(Channel.cancel(key))
                 continue
-            answered_rows.append((key, h, en, tr_text))
             display_tr = shown_text(key, tr_text, self.show_keys, self.char_mode)
             try:
                 msgs.append(Channel.text(key, h, display_tr))
+                answered_rows.append((key, h, en, tr_text))
             except ValueError:
-                msgs.append(Channel.text(key, h, key_tag(key, en, self.show_keys) + en))
+                log.warning("translated text for key %d exceeds 64KB IPC limit; cancelling", key)
+                msgs.append(Channel.cancel(key))
         self.channel.send(msgs)
         self.stats.sends += 1
         before = self.answered
@@ -572,6 +573,10 @@ def cache_db_watcher(patch: CachePatch, cache_db: Path, map_db: Path | None = No
                              n, patch.show_keys or "off", patch.char_mode)
                 patch.apply(cache_db)
                 return
+        except sqlite3.OperationalError as exc:
+            log.debug("cache_db_watcher waiting for lock on %s: %s", cache_db, exc)
+            time.sleep(5)
+            continue
         except Exception as exc:  # noqa: BLE001
             log.warning("cannot apply the patch to %s: %s", cache_db, exc)
             return
@@ -749,8 +754,8 @@ def main() -> int:
 
     engine = ModuleEngine(lt.FakeTranslator() if fake else None, glossary,
                           args.lang_dir / lang.file("cache", ".jsonl"), args.cache_db,
-                          patch=patch, keep_items_english=bool(cfg.get("keep_items_english", True)))
-    engine.char_mode = Channel.CHAR_MODE
+                          patch=patch, keep_items_english=bool(cfg.get("keep_items_english", True)),
+                          char_mode=Channel.CHAR_MODE)
     keymap = None
     try:
         keymap = lt.KeyMap(args.lang_dir / lang.file("map", ".db"))
@@ -810,6 +815,9 @@ def main() -> int:
                     engine.cv.notify_all()
             except Exception:  # noqa: BLE001
                 log.exception("could not prepare the translation engine (%s)", backend)
+                with engine.cv:
+                    engine.load_failed = True
+                    engine.cv.notify_all()
         threading.Thread(target=load_translator, daemon=True, name="model-loader").start()
 
     threading.Thread(target=cache_db_watcher,

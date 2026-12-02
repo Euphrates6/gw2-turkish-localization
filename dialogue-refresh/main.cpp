@@ -201,6 +201,7 @@ struct PendingBubble {
     void* ownerPtr;
     uint64_t gen;
     uint64_t createdMs;
+    uint32_t initialChildId;
     int stage;
     std::wstring codedText;
 };
@@ -211,7 +212,6 @@ struct PendingChatEntry {
     uint64_t createdMs;
     int stage;
     std::array<uint8_t, 0x40> msgBuf;
-    std::wstring codedText;
 };
 
 static constexpr size_t MAX_PENDING = 128;
@@ -239,6 +239,22 @@ static void InvalidateChatOwner(void* ownerPtr) {
     }
 }
 
+static bool IsBubbleGenCurrent(void* ownerPtr, uint64_t expectedGen) {
+    std::lock_guard<std::mutex> lk(g_PendingMtx);
+    for (const auto& item : g_PendingBubbles) {
+        if (item.ownerPtr == ownerPtr && item.gen == expectedGen) return true;
+    }
+    return false;
+}
+
+static bool IsChatGenCurrent(void* ownerPtr, uint64_t expectedGen) {
+    std::lock_guard<std::mutex> lk(g_PendingMtx);
+    for (const auto& item : g_PendingChats) {
+        if (item.ownerPtr == ownerPtr && item.gen == expectedGen) return true;
+    }
+    return false;
+}
+
 static void __fastcall Hook_BubbleSetData(void* bubble, void* bubbleData) {
     CallbackGuard cb;
     InvalidateBubbleOwner(bubble);
@@ -252,11 +268,15 @@ static void __fastcall Hook_BubbleSetData(void* bubble, void* bubbleData) {
     std::wstring codedCopy;
     if (!SafeReadWideString(coded, codedCopy) || !HasStringIdTag(codedCopy)) return;
 
+    uint32_t frameId = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(bubble) + 0x18);
+    uint32_t initialChildId = (frameId != 0 && g_IsFrameValid && g_GetChildFrame && g_IsFrameValid(frameId))
+        ? g_GetChildFrame(frameId, 0) : 0;
+
     uint64_t gen = g_NextGen.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_PendingMtx);
     if (g_PendingBubbles.size() >= MAX_PENDING) g_PendingBubbles.erase(g_PendingBubbles.begin());
     g_PendingBubbles.push_back(PendingBubble{
-        bubble, gen, GetTickCount64(), 0, std::move(codedCopy)
+        bubble, gen, GetTickCount64(), initialChildId, 0, std::move(codedCopy)
     });
 }
 
@@ -282,7 +302,6 @@ static void __fastcall Hook_ChatEntrySetMsg(void* entry, void* chatMsg) {
     item.createdMs = GetTickCount64();
     item.stage = 0;
     memcpy(item.msgBuf.data(), chatMsg, item.msgBuf.size());
-    item.codedText = std::move(codedCopy);
 
     std::lock_guard<std::mutex> lk(g_PendingMtx);
     if (g_PendingChats.size() >= MAX_PENDING) g_PendingChats.erase(g_PendingChats.begin());
@@ -308,6 +327,7 @@ static int64_t __fastcall Hook_BubbleHandler(void* msg, void* params, void* extr
     uint64_t now = GetTickCount64();
     std::wstring textToApply;
     uint64_t expectedGen = 0;
+    uint32_t expectedChildId = 0;
     {
         std::lock_guard<std::mutex> lk(g_PendingMtx);
         for (auto it = g_PendingBubbles.begin(); it != g_PendingBubbles.end();) {
@@ -320,10 +340,12 @@ static int64_t __fastcall Hook_BubbleHandler(void* msg, void* params, void* extr
                 if (it->stage == 0 && elapsed >= 250) {
                     it->stage = 1;
                     expectedGen = it->gen;
+                    expectedChildId = it->initialChildId;
                     textToApply = it->codedText;
                 } else if (it->stage == 1 && elapsed >= 800) {
                     it->stage = 2;
                     expectedGen = it->gen;
+                    expectedChildId = it->initialChildId;
                     textToApply = it->codedText;
                     // Keep codedText alive until EM_DESTROY or TTL in case SetFrameCodedText stores pointer.
                 }
@@ -339,6 +361,8 @@ static int64_t __fastcall Hook_BubbleHandler(void* msg, void* params, void* extr
     if (frameId == 0 || !g_IsFrameValid(frameId)) return ret;
     uint32_t childId = g_GetChildFrame(frameId, 0);
     if (childId == 0 || !g_IsFrameValid(childId)) return ret;
+    if (expectedChildId != 0 && childId != expectedChildId) return ret;
+    if (!IsBubbleGenCurrent(owner, expectedGen)) return ret;
 
     ReapplyGuard guard;
     g_SetFrameCodedText(childId, textToApply.c_str());
@@ -359,13 +383,12 @@ static int64_t __fastcall Hook_ChatEntryHandler(void* msg, void* params, void* e
     int64_t ret = g_OrigChatEntryHandler ? g_OrigChatEntryHandler(msg, params, extra) : 0;
     if (!cb.active || g_Unloading.load(std::memory_order_acquire) || t_InReapply) return ret;
     if (msgId == 14 || msgId == 4 || msgId == 5 || !owner ||
-        !g_IsFrameValid || !g_GetChildFrame || !g_OrigChatEntrySetMsg) {
+        !g_IsFrameValid || !g_OrigChatEntrySetMsg) {
         return ret;
     }
 
     uint64_t now = GetTickCount64();
     std::array<uint8_t, 0x40> msgCopy{};
-    std::wstring textToApply;
     uint64_t expectedGen = 0;
     {
         std::lock_guard<std::mutex> lk(g_PendingMtx);
@@ -380,12 +403,10 @@ static int64_t __fastcall Hook_ChatEntryHandler(void* msg, void* params, void* e
                     it->stage = 1;
                     expectedGen = it->gen;
                     msgCopy = it->msgBuf;
-                    textToApply = it->codedText;
                 } else if (it->stage == 1 && elapsed >= 800) {
                     it->stage = 2;
                     expectedGen = it->gen;
                     msgCopy = it->msgBuf;
-                    textToApply = it->codedText;
                 }
                 break;
             }
@@ -397,23 +418,27 @@ static int64_t __fastcall Hook_ChatEntryHandler(void* msg, void* params, void* e
     if (!IsReadable(owner, 0x20)) return ret;
     uint32_t frameId = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(owner) + 0x18);
     if (frameId == 0 || !g_IsFrameValid(frameId)) return ret;
-    uint32_t childId = g_GetChildFrame(frameId, 0);
-    if (childId == 0 || !g_IsFrameValid(childId)) return ret;
+    if (!IsChatGenCurrent(owner, expectedGen)) return ret;
 
+    // Re-invoking ChatEntrySetMsg with the saved msgBuf re-triggers GW2's CodedText decode so text_translator supplies the cached Turkish string.
     ReapplyGuard guard;
-    *reinterpret_cast<const wchar_t**>(msgCopy.data() + 0x10) = textToApply.c_str();
     g_OrigChatEntrySetMsg(owner, msgCopy.data());
     return ret;
 }
 
 static void AddonLoad(AddonAPI_t* aApi) {
+    if (!g_HookedTargets.empty()) return;
     g_Api = aApi;
     g_Unloading.store(false, std::memory_order_release);
+
+    auto logMsg = [](ELogLevel lvl, const char* msg) {
+        if (g_Api && g_Api->Log) g_Api->Log(lvl, "DialogueRefresh", msg);
+    };
 
     uintptr_t textStart = 0;
     size_t textSize = 0;
     if (!GetTextSection(textStart, textSize)) {
-        g_Api->Log(LOGL_CRITICAL, "DialogueRefresh", "ERROR: Failed to locate .text section.");
+        logMsg(LOGL_CRITICAL, "ERROR: Failed to locate .text section.");
         return;
     }
 
@@ -482,7 +507,7 @@ static void AddonLoad(AddonAPI_t* aApi) {
     if (!aGetChild || !aIsValid ||
         !IsExecutable(reinterpret_cast<void*>(aGetChild)) ||
         !IsExecutable(reinterpret_cast<void*>(aIsValid))) {
-        g_Api->Log(LOGL_CRITICAL, "DialogueRefresh", "Unsupported game build: core frame helpers not uniquely matched. Addon disabled.");
+        logMsg(LOGL_CRITICAL, "Unsupported game build: core frame helpers not uniquely matched. Addon disabled.");
         return;
     }
     g_GetChildFrame = reinterpret_cast<FnGetChildFrame>(aGetChild);
@@ -508,7 +533,7 @@ static void AddonLoad(AddonAPI_t* aApi) {
     }
     if (!bubbleOk) {
         g_SetFrameCodedText = nullptr;
-        g_Api->Log(LOGL_WARNING, "DialogueRefresh", "Speech bubble group disabled (signature mismatch or hook error).");
+        logMsg(LOGL_WARNING, "Speech bubble group disabled (signature mismatch or hook error).");
     }
 
     bool chatOk = false;
@@ -528,11 +553,11 @@ static void AddonLoad(AddonAPI_t* aApi) {
         }
     }
     if (!chatOk) {
-        g_Api->Log(LOGL_WARNING, "DialogueRefresh", "ChatLog group disabled (signature mismatch or hook error).");
+        logMsg(LOGL_WARNING, "ChatLog group disabled (signature mismatch or hook error).");
     }
 
     if (bubbleOk || chatOk) {
-        g_Api->Log(LOGL_INFO, "DialogueRefresh", "Active (owner-scoped speech bubble + chatbox NPC refresh).");
+        logMsg(LOGL_INFO, "Active (owner-scoped speech bubble + chatbox NPC refresh).");
     }
 }
 
@@ -541,23 +566,26 @@ static void AddonUnload() {
     for (void* t : g_HookedTargets) {
         if (g_Api && g_Api->MinHook_Disable) g_Api->MinHook_Disable(t);
     }
-    for (int i = 0; i < 100 && g_ActiveCallbacks.load(std::memory_order_acquire) > 0; ++i) {
+    for (int i = 0; i < 2000 && g_ActiveCallbacks.load(std::memory_order_acquire) > 0; ++i) {
         Sleep(1);
     }
-    for (void* t : g_HookedTargets) {
-        if (g_Api && g_Api->MinHook_Remove) g_Api->MinHook_Remove(t);
-    }
-    g_HookedTargets.clear();
-    g_OrigBubbleHandler = nullptr;
-    g_OrigBubbleSetData = nullptr;
-    g_OrigChatEntrySetMsg = nullptr;
-    g_OrigChatEntryHandler = nullptr;
-    {
+    bool drained = (g_ActiveCallbacks.load(std::memory_order_acquire) == 0);
+    if (drained) {
+        for (void* t : g_HookedTargets) {
+            if (g_Api && g_Api->MinHook_Remove) g_Api->MinHook_Remove(t);
+        }
+        g_HookedTargets.clear();
+        g_OrigBubbleHandler = nullptr;
+        g_OrigBubbleSetData = nullptr;
+        g_OrigChatEntrySetMsg = nullptr;
+        g_OrigChatEntryHandler = nullptr;
         std::lock_guard<std::mutex> lk(g_PendingMtx);
         g_PendingBubbles.clear();
         g_PendingChats.clear();
     }
-    if (g_Api) g_Api->Log(LOGL_INFO, "DialogueRefresh", "Addon unloaded cleanly.");
+    if (g_Api && g_Api->Log) {
+        g_Api->Log(LOGL_INFO, "DialogueRefresh", drained ? "Addon unloaded cleanly." : "Addon unloading with active callbacks; skipping MinHook_Remove.");
+    }
 }
 
 static AddonDefinition_t AddonDef = {

@@ -8,6 +8,8 @@ from pathlib import Path
 from build_manifest import manifest_mod, sha256_bytes, sha256_file
 
 REUSED = {"d3d11.dll", "Local_Translator_TR.exe", "opus-mt-en-tr-ct2.zip", "text_translator.dll"}
+STANDARD_5 = REUSED | {"turkish_font.dll"}
+STANDARD_6 = STANDARD_5 | {"dialogue_refresh.dll"}
 
 
 def verify_release(directory: Path, tag: str, reuse_only: bool = False, reuse_font: bool = False) -> None:
@@ -21,9 +23,14 @@ def verify_release(directory: Path, tag: str, reuse_only: bool = False, reuse_fo
         raise ValueError(f"manifest does not describe {tag}")
 
     specs = {spec.asset: spec for comp in manifest.components for spec in comp.files}
-    if specs.keys() != REUSED | {"turkish_font.dll"}:
-        raise ValueError("manifest does not list the five standard components")
-    assets = REUSED if reuse_only and not reuse_font else specs.keys()
+    if reuse_only:
+        if specs.keys() not in (STANDARD_5, STANDARD_6):
+            raise ValueError("previous manifest does not list the five or six standard components")
+        assets = STANDARD_5 if reuse_font else REUSED
+    else:
+        if specs.keys() != STANDARD_6:
+            raise ValueError("manifest does not list the six standard components")
+        assets = specs.keys()
     for name in sorted(assets):
         spec = specs[name]
         path = directory / name

@@ -28,6 +28,20 @@ static const uint8_t* g_activeBlobPtr = nullptr;
 static size_t g_activeBlobSize = 0;
 static SRWLOCK g_atlasLock = SRWLOCK_INIT;
 static std::atomic<bool> g_unloading{false};
+static std::atomic<int32_t> g_activeCalls{0};
+
+struct CallGuard {
+    bool active;
+    CallGuard() : active(false) {
+        if (!g_unloading.load(std::memory_order_acquire)) {
+            g_activeCalls.fetch_add(1, std::memory_order_acq_rel);
+            if (!g_unloading.load(std::memory_order_acquire)) active = true;
+        }
+    }
+    ~CallGuard() {
+        g_activeCalls.fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
 
 // Function pointer typedef for FileHandle::GetFileData (0xDC1140)
 typedef void* (*FnGetFileData)(void* pHandle, uint32_t* pOutLen);
@@ -78,10 +92,11 @@ static bool IsEarlyBootHookActive()
 // Detour implementation for FileHandle::GetFileData
 void* Detour_GetFileData(void* pHandle, uint32_t* pOutLen)
 {
+    CallGuard cg;
     FnGetFileData origFn = s_orig_GetFileData.load(std::memory_order_acquire);
     void* origRet = origFn ? origFn(pHandle, pOutLen) : nullptr;
 
-    if (g_unloading.load(std::memory_order_acquire) || !pHandle || !origRet || !pOutLen || *pOutLen == 0) {
+    if (!cg.active || g_unloading.load(std::memory_order_acquire) || !pHandle || !origRet || !pOutLen || *pOutLen == 0) {
         return origRet;
     }
 
@@ -350,11 +365,20 @@ void AddonUnload()
         if (APIDefs->MinHook_Disable) {
             APIDefs->MinHook_Disable(s_target_GetFileData);
         }
-        if (APIDefs->MinHook_Remove) {
+        for (int i = 0; i < 500 && g_activeCalls.load(std::memory_order_acquire) > 0; ++i) {
+            Sleep(1);
+        }
+        bool drained = (g_activeCalls.load(std::memory_order_acquire) == 0);
+        if (drained && APIDefs->MinHook_Remove) {
             APIDefs->MinHook_Remove(s_target_GetFileData);
         }
-        Sleep(50);
-        APIDefs->Log(LOGL_INFO, "TurkishFont", "Addon unloaded, hook removed.");
+        if (APIDefs->Log) {
+            APIDefs->Log(LOGL_INFO, "TurkishFont", drained ? "Addon unloaded, hook removed." : "Addon unloading with active detour calls; retaining buffer.");
+        }
+        if (!drained) {
+            s_target_GetFileData = nullptr;
+            return;
+        }
     }
 
     AcquireSRWLockExclusive(&g_atlasLock);
@@ -376,7 +400,7 @@ static AddonDefinition_t AddonDef = {
     ADDON_DESCRIPTION,
     AddonLoad,
     AddonUnload,
-    AF_None,
+    AF_DisableHotloading,
     UP_None,
     nullptr
 };

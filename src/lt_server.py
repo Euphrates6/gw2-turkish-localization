@@ -1382,10 +1382,11 @@ class Engine:
 
     def __init__(self, translator, glossary: Glossary, cache_path: Path | None = None,
                  addon_db: Path | None = None, patch=None,
-                 keep_items_english: bool = True) -> None:
+                 keep_items_english: bool = True, char_mode: str = "smart") -> None:
         self.translator, self.glossary = translator, glossary
         self.keep_items_english = keep_items_english
-        self.char_mode: str = "smart"
+        self.char_mode: str = char_mode
+        self.load_failed: bool = False
         self.cache: dict[str, str] = {}
         self.queue: deque[str] = deque()
         self.queued: set[str] = set()
@@ -1450,7 +1451,9 @@ class Engine:
                 "exact": None if data.get("exact") is None else
                 {str(k): str(v) for k, v in data["exact"].items()},
                 "protect": int(data.get("protect", 1)),
-                "char_mode": str(data.get("char_mode", ""))}
+                "char_mode": str(data.get("char_mode", "")),
+                "keep_items_english": bool(data.get("keep_items_english", True)),
+                "has_keep_items": "keep_items_english" in data}
 
     def outdated(self, line: str, version: int) -> bool:
         return ((version < 9 and recipe_split(line) is not None and "Mini " in line)
@@ -1475,6 +1478,8 @@ class Engine:
         purge: set[str] = set()
         english: set[str] = set()
         cur_char_mode = str(getattr(self, "char_mode", "off") or "off")
+        cur_keep_items = bool(getattr(self, "keep_items_english", True))
+        keep_items_changed = False
         with self.cv:
             self.gen += 1
             old = self._read_snapshot() if self.snapshot_path else None
@@ -1484,6 +1489,7 @@ class Engine:
                 dropped = len(self.cache)
                 self.cache.clear()
             else:
+                keep_items_changed = old.get("keep_items_english", True) != cur_keep_items
                 old_terms = old["terms"]
                 changed = {k for k in old_terms.keys() | new_terms.keys()
                            if old_terms.get(k) != new_terms.get(k)}
@@ -1530,6 +1536,20 @@ class Engine:
                             del self.cache[s]
                         english |= set(invented.values())
                         dropped += len(invented)
+                if keep_items_changed and self.cache:
+                    affected = [
+                        s for s in list(self.cache.keys())
+                        if recipe_split(s) is not None
+                        or is_stat_or_mechanic_line(s)
+                        or is_item_or_location_name(s, self.glossary)
+                    ]
+                    for s in affected:
+                        old_val = self.cache.pop(s)
+                        if old_val == s:
+                            english.add(s)
+                        else:
+                            purge.add(old_val)
+                    dropped += len(affected)
             upgrade = old is not None and old["protect"] < PROTECT_VERSION
         purge_ok = True
         if purge:
@@ -1543,11 +1563,13 @@ class Engine:
                                             and self.cache_path.exists()):
                         self._rewrite_cache()
                     if self.snapshot_path and (changed is None or changed or upgrade
-                                               or old["exact"] is None or old.get("char_mode") != cur_char_mode):
+                                               or old["exact"] is None or old.get("char_mode") != cur_char_mode
+                                               or keep_items_changed or not old.get("has_keep_items", False)):
                         tmp = self.snapshot_path.with_suffix(".tmp")
                         tmp.write_text(json.dumps({"terms": new_terms, "exact": new_exact,
                                                    "protect": PROTECT_VERSION,
-                                                   "char_mode": cur_char_mode},
+                                                   "char_mode": cur_char_mode,
+                                                   "keep_items_english": cur_keep_items},
                                                   ensure_ascii=False, indent=0), encoding="utf-8")
                         os.replace(tmp, self.snapshot_path)
                 except OSError as exc:
@@ -1591,10 +1613,20 @@ class Engine:
     def _work(self) -> None:
         while True:
             with self.cv:
-                while not self.queue or self.translator is None:
+                while not self.queue or (self.translator is None and not self.load_failed):
                     self.cv.wait(1.0)
                 batch = [self.queue.popleft() for _ in range(min(self.BATCH, len(self.queue)))]
                 gen = self.gen
+                failed_load = self.translator is None and self.load_failed
+            if failed_load:
+                with self.cv:
+                    self.given_up.update(batch)
+                    for line in batch:
+                        self.queued.discard(line)
+                    if self.finished is not None:
+                        self.finished.extend(batch)
+                    self.cv.notify_all()
+                continue
             try:
                 results = self._translate_lines(batch)
             except Exception:
@@ -1723,6 +1755,8 @@ class Engine:
             model_outs = self.translator.translate([prepared[i][0] for i in model_idx]) if model_idx else []
         finally:
             self.time_model += time.perf_counter() - t1
+        if len(model_outs) != len(model_idx):
+            return self._translate_plain(lines, start_idx=10, allow_retry=False) if allow_retry else {}
         outs = [p for p, _ in prepared]
         for i, out in zip(model_idx, model_outs):
             outs[i] = out
@@ -1735,6 +1769,10 @@ class Engine:
                 continue
             for ph, original in restore.items():
                 out = out.replace(ph, original)
+            if re.search(r"QZ[0-9A-Za-z]{1,4}QZ", out) or self._partial_english(line, out):
+                if allow_retry:
+                    retry_lines.append(line)
+                continue
             if len(src.split()) <= INVENTED_WORDS and invented_piece(src, out):
                 continue
             if out.endswith(".") and not out.endswith("..") and not line.rstrip().endswith(END_PUNCT):

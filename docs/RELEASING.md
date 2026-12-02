@@ -4,20 +4,22 @@
 
 Set VERSION, run CI, and tag the source commit with the matching v-prefixed
 version. Run **Release package** in GitHub Actions with that tag and the
-previous published tag. Use this workflow for releases that reuse the
-translator executable, offline model, Nexus, and Text Translator binaries.
-The workflow verifies the four previous assets, builds the Hub and font DLL,
-and uploads the verified eight-file package as an Actions artifact. For a
-Hub-only release, enable **reuse_font** to keep the previous font DLL byte
-for byte. Add the matching release notes from this folder, and record the
-hashes printed by the verification step.
+previous published tag, or build locally via `build_all.py --release --reuse-from`.
+`build_all.py --release --reuse-from <prev>` reuses unchanged third-party and
+model binaries (`d3d11.dll`, `text_translator.dll`, `opus-mt-en-tr-ct2.zip`),
+while rebuilding `Local_Translator_TR.exe`, `dialogue_refresh.dll`, and
+`GW2_TR_Hub.zip` from source (pass `--reuse-font` to also keep `turkish_font.dll`
+byte for byte). The verified package contains **nine files** (6 components:
+`d3d11.dll`, `Local_Translator_TR.exe`, `opus-mt-en-tr-ct2.zip`,
+`text_translator.dll`, `turkish_font.dll`, `dialogue_refresh.dll`, plus
+`GW2_TR_Hub.zip`, `manifest.json`, and `manifest.json.sha256`).
 
-Attach the eight files to the GitHub release for the same tag, then mark it
+Attach all nine files to the GitHub release for the same tag, then mark it
 Latest. Users on a manifest-enabled Hub will receive the component update
-through that release. For a manual build, use the same inputs.
+through that release.
 
-    python build_all.py --release --reuse-from path/to/previous-release
-    python tools/verify_release.py release_v0.13.5 v0.13.5
+    python build_all.py --release --reuse-from path/to/previous-release --reuse-font
+    python tools/verify_release.py release_v0.13.7 v0.13.7
 
 ## Rebuild the v0.13.4 font atlas
 

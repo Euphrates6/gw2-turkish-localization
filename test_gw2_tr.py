@@ -1001,6 +1001,19 @@ def test_placeholder_retry_and_partial_english_purge() -> None:
 
 
 def test_dialogue_refresh_manifest_required_and_uninstall() -> None:
+    import hashlib
+    import zipfile
+    from unittest.mock import patch as mock_patch
+    import manifest as manifest_mod
+    import state as state_mod
+    import applier as app_mod
+
+    tools_dir = ROOT / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import build_manifest as bm
+    import verify_release as vr
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         gw2_dir = tmp_path / "gw2"
@@ -1010,17 +1023,39 @@ def test_dialogue_refresh_manifest_required_and_uninstall() -> None:
         (gw2_dir / "Gw2-64.exe").write_bytes(b"MZ")
         dr_dll = addons_dir / "dialogue_refresh.dll"
         dr_dll.write_bytes(b"MZ\x90\x00")
+        (addons_dir / "text_translator.dll").write_bytes(b"MZ\x90\x00")
+        (addons_dir / "turkish_font.dll").write_bytes(b"MZ\x90\x00")
+
+        # User data and sibling module that MUST survive uninstall
+        mod_dir = addons_dir / "text_translator" / "modules" / "local_translator_tr"
+        tr_dir = mod_dir / "TR"
+        model_dir = tr_dir / "model"
+        model_dir.mkdir(parents=True)
+        (mod_dir / "Local_Translator_TR.exe").write_bytes(b"MZ")
+        (mod_dir / "module.toml").write_text('name = "Local Translator TR"\n', encoding="utf-8")
+        (model_dir / "model.bin").write_bytes(b"MODEL")
+        (mod_dir / "cache.db").write_bytes(b"USER_CACHE")
+        (tr_dir / "glossary_tr.json").write_text('{"exact": {"Custom": "Özel"}, "terms": {}}', encoding="utf-8")
+        (tr_dir / "config.json").write_text('{"api_key": "secret"}', encoding="utf-8")
+        sibling_dir = addons_dir / "text_translator" / "modules" / "other_lang"
+        sibling_dir.mkdir(parents=True)
+
         cfg_path = nexus_dir / "AddonConfig.json"
         cfg_path.write_text(
             json.dumps([
-                {"Name": "GW2 TR Dialogue Refresh", "Signature": hub_app.NEXUS_SIG_DIALOGUE_REFRESH, "IsLoaded": False},
+                {"Name": "GW2 TR Dialogue Refresh", "Signature": hub_app.NEXUS_SIG_DIALOGUE_REFRESH, "IsLoaded": False, "IsPermanentlyDisabled": True},
                 {"Name": "ArcDPS", "Signature": -617263, "IsLoaded": True},
             ]),
             encoding="utf-8",
         )
 
         # 1. dialogue_refresh is required (always enabled without toggle)
-        import manifest as manifest_mod
+        valid_pe = bytearray(20_000)
+        valid_pe[0:2] = b"MZ"
+        valid_pe[0x3C:0x40] = (0x80).to_bytes(4, "little")
+        valid_pe[0x80:0x84] = b"PE\x00\x00"
+        pe_bytes = bytes(valid_pe)
+        pe_sha = hashlib.sha256(pe_bytes).hexdigest()
         m = manifest_mod.validate_schema({
             "schema_version": 1,
             "version": "0.13.7",
@@ -1031,7 +1066,7 @@ def test_dialogue_refresh_manifest_required_and_uninstall() -> None:
                     "target": "game",
                     "order": 32,
                     "required": True,
-                    "files": [{"path": "addons/dialogue_refresh.dll", "asset": "dialogue_refresh.dll", "sha256": "a" * 64, "size": 4}],
+                    "files": [{"path": "addons/dialogue_refresh.dll", "asset": "dialogue_refresh.dll", "sha256": pe_sha, "size": len(pe_bytes)}],
                 }
             },
         })
@@ -1039,16 +1074,104 @@ def test_dialogue_refresh_manifest_required_and_uninstall() -> None:
         assert len(plan_default.download) == 1
         assert plan_default.download[0].component.id == "addon.dialogue_refresh"
 
-        # 2. uninstall_mod removes dialogue_refresh.dll and its AddonConfig entry while preserving ArcDPS
+        # 1b. verify_disk_hash=True detects corrupted DLL on disk even when InstallState matches
+        mstate_root = tmp_path / "mstate"
+        st = state_mod.InstallState(mstate_root)
+        st.save({"version": "0.13.7", "files": {"addons/dialogue_refresh.dll": pe_sha}})
+        plan_repair = manifest_mod.plan_update(m, gw2_dir, local_state=st.load(), toggles={}, verify_disk_hash=True)
+        assert len(plan_repair.download) == 1 and plan_repair.download[0].reason == "hash_mismatch"
+
+        # 1c. respect_permanent_disable=True preserves Nexus IsPermanentlyDisabled on dialogue_refresh
+        staged_pe = tmp_path / "dr_good.dll"
+        staged_pe.write_bytes(pe_bytes)
+        with mock_patch.object(hub_app.process_guard, "blocking_processes", return_value=[]):
+            with mock_patch.object(hub_app.manifest_mod, "fetch_manifest", return_value=m):
+                with mock_patch.object(hub_app.downloader_mod, "download_verified", return_value=staged_pe):
+                    res_up = hub_app.HubAPI()
+                    res_up._game_dir = gw2_dir
+                    res_up._res_dir = tmp_path / "res_iso"
+                    res_up.install_from_manifest(state_root=mstate_root)
+        cfg_after_up = json.loads(cfg_path.read_text(encoding="utf-8"))
+        dr_entry = next(x for x in cfg_after_up if x["Signature"] == hub_app.NEXUS_SIG_DIALOGUE_REFRESH)
+        assert dr_entry["IsPermanentlyDisabled"] is True and dr_entry["IsLoaded"] is False
+
+        # 1d. Rollback failure records rollback_failed journal and reports failure cleanly
+        existing_dr = dr_dll.read_bytes()
+        m_rb = manifest_mod.validate_schema({
+            "schema_version": 1,
+            "version": "0.13.7",
+            "base_url": f"https://github.com/{lt.GITHUB_REPO}/releases/download/v0.13.7/",
+            "components": {
+                "c1": {"label": "C1", "target": "game", "order": 1, "files": [{"path": "addons/dialogue_refresh.dll", "asset": "a.dll", "sha256": pe_sha, "size": len(pe_bytes)}]},
+                "c2": {"label": "C2", "target": "game", "order": 2, "files": [{"path": "addons/missing.dll", "asset": "b.dll", "sha256": "0" * 64, "size": 10}]},
+            },
+        })
+        rb_state = state_mod.InstallState(tmp_path / "rbstate")
+        with mock_patch.object(app_mod, "_rollback", return_value=["dialogue_refresh.dll: locked"]):
+            try:
+                app_mod.apply_plan(manifest_mod.plan_update(m_rb, gw2_dir), {pe_sha: staged_pe}, gw2_dir, rb_state)
+                raise AssertionError("Expected ApplyError")
+            except app_mod.ApplyError as exc:
+                assert "geri alınamadı" in str(exc)
+        assert rb_state.pending_journal()["status"] == "rollback_failed"
+        dr_dll.write_bytes(existing_dr)
+
+        # 2. uninstall_mod preserves user data + sibling text_translator.dll, and deletes tt_dll only when alone
         api = hub_app.HubAPI()
         api._game_dir = gw2_dir
+        api._res_dir = tmp_path / "res_iso"
         res = api.uninstall_mod(remove_nexus=False)
         assert res["ok"] is True
         assert not dr_dll.exists()
+        assert not (addons_dir / "turkish_font.dll").exists()
+        assert not (mod_dir / "Local_Translator_TR.exe").exists()
+        assert not model_dir.exists()
+        assert (mod_dir / "cache.db").is_file()
+        assert (tr_dir / "glossary_tr.json").is_file()
+        assert (tr_dir / "config.json").is_file()
+        assert (addons_dir / "text_translator.dll").is_file(), "text_translator.dll must remain when sibling module exists"
+        sibling_dir.rmdir()
+        res2 = api.uninstall_mod(remove_nexus=False)
+        assert res2["ok"] is True
+        assert not (addons_dir / "text_translator.dll").exists()
         remaining = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert len(remaining) == 1 and remaining[0]["Name"] == "ArcDPS"
 
-    print("[PASS] 20. Dialogue Refresh required manifest install & clean uninstall")
+        # 3. verify_release supports 6 components & Engine keep_items_english flip + runtime _partial_english check
+        rel_dir = tmp_path / "rel6"
+        rel_dir.mkdir()
+        for name in ("d3d11.dll", "Local_Translator_TR.exe", "text_translator.dll", "turkish_font.dll", "dialogue_refresh.dll"):
+            (rel_dir / name).write_bytes(pe_bytes)
+        with zipfile.ZipFile(rel_dir / "opus-mt-en-tr-ct2.zip", "w") as zf:
+            zf.writestr("model.bin", b"M")
+        with zipfile.ZipFile(rel_dir / "GW2_TR_Hub.zip", "w") as zf:
+            zf.writestr("GW2_TR_Hub/GW2_TR_Hub.exe", pe_bytes)
+            zf.writestr("GW2_TR_Hub/_internal/VERSION", "0.13.7")
+        m_raw = bm.build_manifest(rel_dir, "0.13.7")
+        m_bytes = (json.dumps(m_raw, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        (rel_dir / "manifest.json").write_bytes(m_bytes)
+        (rel_dir / "manifest.json.sha256").write_text(f"{bm.sha256_bytes(m_bytes)}  manifest.json\n", encoding="utf-8")
+        vr.verify_release(rel_dir, "v0.13.7")
+        vr.verify_release(rel_dir, "v0.13.7", reuse_only=True, reuse_font=True)
+
+        class LeakTranslator:
+            def translate(self, batch: list[str]) -> list[str]:
+                return [s.replace("Look at", "Bak") if "QZ00QZ" in s else "Tarif: " + s for s in batch]
+
+        g_rt = lt.Glossary()
+        g_rt.terms = [("Superior Sigil of Force", "Superior Sigil of Force")]
+        cache_p = tmp_path / "rt_cache.jsonl"
+        eng_rt = lt.Engine(LeakTranslator(), g_rt, cache_path=cache_p, keep_items_english=True)
+        # Multi-piece partial English leak rejected at runtime
+        leak_line = "Mordremoth has already claimed too many victims. Look at the damage here."
+        assert leak_line not in eng_rt._translate_plain([leak_line], allow_retry=False)
+        # keep_items_english flip (True -> False) purges cached item row
+        eng_rt.cache["Superior Sigil of Force"] = "Superior Sigil of Force"
+        eng_rt._rewrite_cache()
+        eng_rt2 = lt.Engine(LeakTranslator(), g_rt, cache_path=cache_p, keep_items_english=False)
+        assert "Superior Sigil of Force" not in eng_rt2.cache
+
+    print("[PASS] 20. Dialogue Refresh, safe uninstall, 6-comp verify_release & Engine resilience")
 
 
 if __name__ == "__main__":
