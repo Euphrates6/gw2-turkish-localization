@@ -46,9 +46,9 @@ jobs:
       - name: Verify canonical atlas SHA-256 and compile real turkish_font.dll
         run: python build_all.py --dll-only
 
-      - name: Validate built turkish_font.dll PE header
+      - name: Validate built turkish_font.dll and dialogue_refresh.dll PE headers
         run: |
-          python -c "import sys; from pathlib import Path; sys.path.insert(0,'src'); sys.path.insert(0,'hub'); import downloader; p=Path('font-injector/addon/turkish_font.dll'); assert downloader.validate_pe_file(p), 'Invalid PE DLL'; print('turkish_font.dll PE OK:', p.stat().st_size, 'bytes')"
+          python -c "import sys; from pathlib import Path; sys.path.insert(0,'src'); sys.path.insert(0,'hub'); import downloader; [assert_ok := (downloader.validate_pe_file(Path(p)), print(p, 'PE OK:', Path(p).stat().st_size, 'bytes')) for p in ('font-injector/addon/turkish_font.dll', 'dialogue-refresh/dialogue_refresh.dll')]; assert all(downloader.validate_pe_file(Path(p)) for p in ('font-injector/addon/turkish_font.dll', 'dialogue-refresh/dialogue_refresh.dll'))"
 
       - name: Stage canonical atlas and verify legacy Rust loader (cargo check --locked)
         shell: pwsh

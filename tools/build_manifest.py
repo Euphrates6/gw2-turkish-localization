@@ -61,6 +61,7 @@ def build_manifest(
         ("model.opus_mt_tr", "Çevrimdışı OPUS-MT Modeli", "mod", 20, True, "", False, "TR/model", "opus-mt-en-tr-ct2.zip", "", "zip"),
         ("addon.text_translator", "Text Translator Eklentisi", "game", 30, True, "", False, "addons/text_translator.dll", "text_translator.dll", "pe", ""),
         ("addon.font_injector", "Türkçe Font Enjektörü", "game", 31, False, "font_injector", False, "addons/turkish_font.dll", "turkish_font.dll", "pe", ""),
+        ("addon.dialogue_refresh", "NPC Diyalog Yenileme (Deneysel)", "game", 32, False, "dialogue_refresh", False, "addons/dialogue_refresh.dll", "dialogue_refresh.dll", "pe", ""),
     ]
 
     for cid, label, target, order, req, toggle, if_missing, rel_path, asset_name, validate, archive in specs:

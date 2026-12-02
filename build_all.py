@@ -79,6 +79,28 @@ def build_font_injector_dll() -> Path:
     return dll_out
 
 
+def build_dialogue_refresh_dll() -> Path:
+    """Compiles dialogue-refresh/dialogue_refresh.dll using MinGW windres + g++."""
+    windres = shutil.which("windres")
+    gxx = shutil.which("g++")
+    if not windres or not gxx:
+        missing = [n for n, p in (("windres", windres), ("g++", gxx)) if not p]
+        raise SystemExit(
+            f"ERROR: Missing C++ build tools on PATH: {', '.join(missing)}. "
+            "Install MinGW-w64 (ucrt64) and ensure g++/windres are on PATH."
+        )
+    dr_dir = ROOT / "dialogue-refresh"
+    run([windres, "resource.rc", "-O", "coff", "-o", "resource.res"], cwd=dr_dir)
+    run([
+        gxx, "-shared", "-O2", "-std=c++20",
+        "-static-libgcc", "-static-libstdc++", "-static",
+        "-o", "dialogue_refresh.dll", "main.cpp", "resource.res", "-lpsapi",
+    ], cwd=dr_dir)
+    dll_out = dr_dir / "dialogue_refresh.dll"
+    print(f"[+] Built: {dll_out} ({dll_out.stat().st_size / (1024*1024):.2f} MB)")
+    return dll_out
+
+
 def build_legacy_proxy_dll() -> Path:
     """Opt-in (--legacy-proxy): compiles deprecated Rust version.dll proxy."""
     cargo = shutil.which("cargo")
@@ -187,6 +209,7 @@ def assemble_release(*, reuse_from: Path | None = None, reuse_font: bool = False
         (ROOT / "dist" / "GW2_TR_Hub.zip", rel_dir / "GW2_TR_Hub.zip"),
         (ROOT / "dist" / "Local_Translator_TR.exe", rel_dir / "Local_Translator_TR.exe"),
         (font_dll, rel_dir / "turkish_font.dll"),
+        (ROOT / "dialogue-refresh" / "dialogue_refresh.dll", rel_dir / "dialogue_refresh.dll"),
         (_pick("d3d11.dll", ROOT / "assets" / "d3d11.dll"), rel_dir / "d3d11.dll"),
         (_pick("text_translator.dll", ROOT / "assets" / "addons" / "text_translator.dll"), rel_dir / "text_translator.dll"),
     ]
@@ -229,6 +252,7 @@ def main() -> int:
 
     if args.dll_only:
         build_font_injector_dll()
+        build_dialogue_refresh_dll()
         if args.legacy_proxy:
             build_legacy_proxy_dll()
         return 0
@@ -236,6 +260,7 @@ def main() -> int:
     if not args.hub_only:
         if not args.reuse_font:
             build_font_injector_dll()
+        build_dialogue_refresh_dll()
         if args.legacy_proxy:
             build_legacy_proxy_dll()
         build_local_translator_exe()

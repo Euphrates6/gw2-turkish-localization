@@ -58,6 +58,7 @@ SCANCODE_TO_KEY = {
 
 NEXUS_SIG_TEXT_TRANSLATOR = -541596960
 NEXUS_SIG_TURKISH_FONT = 1414877771  # 'TURK' (0x5455524B)
+NEXUS_SIG_DIALOGUE_REFRESH = 1146242374  # 'DREF' (0x44524546)
 KEYBIND_ID = "TEXTTRANSLATOR_TOGGLE_SHOW_TRANSLATED"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{lt.GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{lt.GITHUB_REPO}/releases/latest"
@@ -645,7 +646,10 @@ class HubAPI:
                     m,
                     self._game_dir,
                     local_state=st,
-                    toggles={"font_injector": bool(cfg.get("font_injector", True))},
+                    toggles={
+                        "font_injector": bool(cfg.get("font_injector", True)),
+                        "dialogue_refresh": bool(cfg.get("dialogue_refresh", False)),
+                    },
                 )
                 result["plan_summary"] = {
                     "download_count": len(plan.download),
@@ -715,7 +719,10 @@ class HubAPI:
                 m,
                 self._game_dir,
                 local_state=st.load(),
-                toggles={"font_injector": bool(cfg.get("font_injector", True))},
+                toggles={
+                    "font_injector": bool(cfg.get("font_injector", True)),
+                    "dialogue_refresh": bool(cfg.get("dialogue_refresh", False)),
+                },
             )
             logs.append(
                 f"Manifest v{m.version} doğrulandı: {len(plan.download)} bileşen indirilecek "
@@ -795,6 +802,8 @@ class HubAPI:
         self._write_contributor(author, sk)
         self._update_addon_config(NEXUS_SIG_TEXT_TRANSLATOR, "Text Translator", True)
         self._update_addon_config(NEXUS_SIG_TURKISH_FONT, "GW2 Turkish Font Injector", bool(cfg.get("font_injector", True)))
+        if (self._game_dir / "addons" / "dialogue_refresh.dll").is_file() or bool(cfg.get("dialogue_refresh", False)):
+            self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", bool(cfg.get("dialogue_refresh", False)))
         kb = self._read_keybind()
         self.set_keybind(kb)
         sync_res = self.sync_cache_characters()
@@ -999,6 +1008,8 @@ class HubAPI:
         # 6. Enable addons in Nexus AddonConfig.json & ensure ALT+T keybind in InputBinds.json
         self._update_addon_config(NEXUS_SIG_TEXT_TRANSLATOR, "Text Translator", True)
         self._update_addon_config(NEXUS_SIG_TURKISH_FONT, "GW2 Turkish Font Injector", bool(cfg.get("font_injector", True)))
+        if (self._game_dir / "addons" / "dialogue_refresh.dll").is_file() or bool(cfg.get("dialogue_refresh", False)):
+            self._update_addon_config(NEXUS_SIG_DIALOGUE_REFRESH, "GW2 TR Dialogue Refresh", bool(cfg.get("dialogue_refresh", False)))
         kb = self._read_keybind()
         self.set_keybind(kb)
         logs.append(f"Oyun içi çeviri kısayolu [{kb['label']}] olarak ayarlandı.")
@@ -1068,6 +1079,15 @@ class HubAPI:
                 logs.append(f"turkish_font.dll silinirken uyarı: {e}")
         (addons_dir / "turkish_font.disabled").unlink(missing_ok=True)
 
+        # 4b. Remove dialogue_refresh.dll
+        dr_dll = addons_dir / "dialogue_refresh.dll"
+        if dr_dll.is_file():
+            try:
+                dr_dll.unlink(missing_ok=True)
+                logs.append("dialogue_refresh.dll kaldırıldı.")
+            except Exception as e:
+                logs.append(f"dialogue_refresh.dll silinirken uyarı: {e}")
+
         # 5. Remove the legacy GW2-TR proxy if it belongs to this mod.
         try:
             if _remove_owned_legacy_proxy(self._game_dir, state_mod.InstallState()):
@@ -1083,7 +1103,9 @@ class HubAPI:
                 if isinstance(raw, list):
                     filtered = [
                         item for item in raw
-                        if isinstance(item, dict) and item.get("Signature") not in (NEXUS_SIG_TEXT_TRANSLATOR, NEXUS_SIG_TURKISH_FONT)
+                        if isinstance(item, dict) and item.get("Signature") not in (
+                            NEXUS_SIG_TEXT_TRANSLATOR, NEXUS_SIG_TURKISH_FONT, NEXUS_SIG_DIALOGUE_REFRESH
+                        )
                     ]
                     cfg_path.write_text(json.dumps(filtered, ensure_ascii=False, indent=2), encoding="utf-8")
                     logs.append("Nexus eklenti kayıtları temizlendi.")

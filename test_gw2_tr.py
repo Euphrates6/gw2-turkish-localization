@@ -1000,6 +1000,61 @@ def test_placeholder_retry_and_partial_english_purge() -> None:
     print("[PASS] 19. Placeholder QZ00QZ/retry, Channel.cancel, SQLite lock-safe purge (315900 regression)")
 
 
+def test_dialogue_refresh_manifest_default_off_and_uninstall() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        gw2_dir = tmp_path / "gw2"
+        addons_dir = gw2_dir / "addons"
+        nexus_dir = addons_dir / "Nexus"
+        nexus_dir.mkdir(parents=True)
+        (gw2_dir / "Gw2-64.exe").write_bytes(b"MZ")
+        dr_dll = addons_dir / "dialogue_refresh.dll"
+        dr_dll.write_bytes(b"MZ\x90\x00")
+        cfg_path = nexus_dir / "AddonConfig.json"
+        cfg_path.write_text(
+            json.dumps([
+                {"Name": "GW2 TR Dialogue Refresh", "Signature": hub_app.NEXUS_SIG_DIALOGUE_REFRESH, "IsLoaded": False},
+                {"Name": "ArcDPS", "Signature": -617263, "IsLoaded": True},
+            ]),
+            encoding="utf-8",
+        )
+
+        # 1. dialogue_refresh toggle defaults to False when omitted from toggles
+        import manifest as manifest_mod
+        m = manifest_mod.validate_schema({
+            "schema_version": 1,
+            "version": "0.13.7",
+            "base_url": f"https://github.com/{lt.GITHUB_REPO}/releases/download/v0.13.7/",
+            "components": {
+                "addon.dialogue_refresh": {
+                    "label": "NPC Diyalog Yenileme (Deneysel)",
+                    "target": "game",
+                    "order": 32,
+                    "required": False,
+                    "toggle": "dialogue_refresh",
+                    "files": [{"path": "addons/dialogue_refresh.dll", "asset": "dialogue_refresh.dll", "sha256": "a" * 64, "size": 4}],
+                }
+            },
+        })
+        plan_default = manifest_mod.plan_update(m, gw2_dir, local_state={}, toggles={})
+        assert len(plan_default.download) == 0
+        assert any(c.id == "addon.dialogue_refresh" and r == "disabled" for c, _, r in plan_default.skip)
+
+        plan_on = manifest_mod.plan_update(m, gw2_dir, local_state={}, toggles={"dialogue_refresh": True})
+        assert len(plan_on.download) == 1
+
+        # 2. uninstall_mod removes dialogue_refresh.dll and its AddonConfig entry while preserving ArcDPS
+        api = hub_app.HubAPI()
+        api._game_dir = gw2_dir
+        res = api.uninstall_mod(remove_nexus=False)
+        assert res["ok"] is True
+        assert not dr_dll.exists()
+        remaining = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert len(remaining) == 1 and remaining[0]["Name"] == "ArcDPS"
+
+    print("[PASS] 20. Dialogue Refresh default-off manifest toggle & clean uninstall")
+
+
 if __name__ == "__main__":
     test_turkish_only_and_case()
     test_font_injector_6_char_fallback()
@@ -1018,4 +1073,5 @@ if __name__ == "__main__":
     test_settings_toml_table_merge_and_addon_reenable()
     test_legacy_proxy_ownership()
     test_placeholder_retry_and_partial_english_purge()
-    print("\nALL 17 TEST SUITES (19 CHECKS) PASSED SUCCESSFULLY!")
+    test_dialogue_refresh_manifest_default_off_and_uninstall()
+    print("\nALL 18 TEST SUITES (20 CHECKS) PASSED SUCCESSFULLY!")
