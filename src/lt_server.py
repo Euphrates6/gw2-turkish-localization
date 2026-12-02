@@ -148,7 +148,7 @@ MAX_DOWNLOAD = 100_000_000
 TOKEN_RE = re.compile(r'%[A-Za-z]+\d*%|</?[A-Za-z][^<>\n]*>|\[[^\[\]\n]*\]')
 _RANGE_SIDE = r"(?:\d+(?:[.,]\d+)*(?:%%)?|%[A-Za-z]+\d*%)"
 RANGE_RE = re.compile(rf"(?<![\w.,]){_RANGE_SIDE}\s?[–-]\s?{_RANGE_SIDE}(?!\w)")
-PROTECT_VERSION = 10
+PROTECT_VERSION = 11
 
 # Plural markers of raw game strings ("Piece[s]", "Box[pl:\"Boxes\"]"):
 PLURAL_RE = re.compile(r'(?<=\w)\[s\]|[\w\'’-]+\[pl:"([^"\[\]\n]*)"\]')
@@ -1506,13 +1506,21 @@ class Engine:
                 changed = changed | exact_changed
                 if old["protect"] < PROTECT_VERSION and self.cache:
                     redo = [s for s, t in self.cache.items() if self.outdated(s, old["protect"])
-                            or (old["protect"] < 4 and bad_percent(t, s))]
+                            or (old["protect"] < 4 and bad_percent(t, s))
+                            or (old["protect"] < 11 and self._partial_english(s, t))]
                     for s in redo:
                         purge.add(self.cache.pop(s))
                     dropped += len(redo)
-                    if old["protect"] < 7:
-                        english = {s for s, t in self.cache.items()
-                                   if t == s and self._needs_translation(s)}
+                    if old["protect"] < 11:
+                        english = {
+                            s for s, t in self.cache.items()
+                            if t == s and self._needs_translation(s)
+                            and not (self.keep_items_english and (
+                                recipe_split(s) is not None
+                                or is_stat_or_mechanic_line(s)
+                                or is_item_or_location_name(s, self.glossary)
+                            ))
+                        }
                         for s in english:
                             del self.cache[s]
                         dropped += len(english)
@@ -1523,30 +1531,48 @@ class Engine:
                         english |= set(invented.values())
                         dropped += len(invented)
             upgrade = old is not None and old["protect"] < PROTECT_VERSION
-            try:
-                if dropped or purge or (changed is None and self.cache_path
-                                        and self.cache_path.exists()):
-                    self._rewrite_cache()
-                if self.snapshot_path and (changed is None or changed or upgrade
-                                           or old["exact"] is None or old.get("char_mode") != cur_char_mode):
-                    tmp = self.snapshot_path.with_suffix(".tmp")
-                    tmp.write_text(json.dumps({"terms": new_terms, "exact": new_exact,
-                                               "protect": PROTECT_VERSION,
-                                               "char_mode": cur_char_mode},
-                                              ensure_ascii=False, indent=0), encoding="utf-8")
-                    os.replace(tmp, self.snapshot_path)
-            except OSError as exc:
-                log.warning("cannot save cache after glossary change: %s", exc)
+        purge_ok = True
         if purge:
-            self._purge_addon_db(purge)
+            purge_ok = bool(self._purge_addon_db(purge)) and purge_ok
         if english:
-            self._purge_addon_lines(english)
+            purge_ok = bool(self._purge_addon_lines(english)) and purge_ok
+        if purge_ok:
+            with self.cv:
+                try:
+                    if dropped or purge or (changed is None and self.cache_path
+                                            and self.cache_path.exists()):
+                        self._rewrite_cache()
+                    if self.snapshot_path and (changed is None or changed or upgrade
+                                               or old["exact"] is None or old.get("char_mode") != cur_char_mode):
+                        tmp = self.snapshot_path.with_suffix(".tmp")
+                        tmp.write_text(json.dumps({"terms": new_terms, "exact": new_exact,
+                                                   "protect": PROTECT_VERSION,
+                                                   "char_mode": cur_char_mode},
+                                                  ensure_ascii=False, indent=0), encoding="utf-8")
+                        os.replace(tmp, self.snapshot_path)
+                except OSError as exc:
+                    log.warning("cannot save cache after glossary change: %s", exc)
 
-    def _purge_addon_db(self, texts: set[str]) -> None:
-        pass
+    def _purge_addon_db(self, texts: set[str]) -> bool:
+        return True
 
-    def _purge_addon_lines(self, lines: set[str]) -> None:
-        pass
+    def _purge_addon_lines(self, lines: set[str]) -> bool:
+        return True
+
+    def _partial_english(self, src: str, out: str) -> bool:
+        """True when a multi-piece translation leaked an English sentence/clause (>=4 words)."""
+        if out == src or recipe_split(src) is not None or not self._needs_translation(src):
+            return False
+        parts = split_pieces(resolve_plural(src), self.glossary)
+        if not parts:
+            return False
+        return any(
+            k == "txt"
+            and len(re.findall(r"[A-Za-z']+", part)) >= 4
+            and not is_item_or_location_name(part, self.glossary)
+            and part in out
+            for k, part in parts
+        )
 
     @classmethod
     def _invented(cls, line: str, out: str) -> bool:
@@ -1589,8 +1615,11 @@ class Engine:
                         else:
                             self.failures[line] = n
                 else:
-                    for line in results:
-                        self.failures.pop(line, None)
+                    for line in batch:
+                        if line in results:
+                            self.failures.pop(line, None)
+                        else:
+                            self.given_up.add(line)
                 self.cache.update(results)
                 for line in batch:
                     self.queued.discard(line)
@@ -1600,11 +1629,11 @@ class Engine:
                 self._append_cache(results)
                 self.cv.notify_all()
 
-    def _protect(self, line: str) -> tuple[str, dict[str, str]]:
+    def _protect(self, line: str, start_idx: int = 0) -> tuple[str, dict[str, str]]:
         restore: dict[str, str] = {}
 
         def stash(match: re.Match) -> str:
-            ph = f"QZ{len(restore)}QZ"
+            ph = f"QZ{start_idx + len(restore):02d}QZ"
             restore[ph] = match.group(0)
             return ph
 
@@ -1616,7 +1645,7 @@ class Engine:
             pattern = g.term_regex(src)
 
             def stash_term(match: re.Match, dst: str = dst) -> str:
-                ph = f"QZ{len(restore)}QZ"
+                ph = f"QZ{start_idx + len(restore):02d}QZ"
                 restore[ph] = dst
                 return ph
 
@@ -1672,19 +1701,20 @@ class Engine:
             results[line] = head + recipe_name(head, it, name) + tail
         done.update({t: results[t] for t in texts if t in results})
         for line, parts in pieces.items():
-            results[line] = join_pieces(parts, done, fixed)
+            if all(t in done for k, t in parts if k == "txt"):
+                results[line] = join_pieces(parts, done, fixed)
         keep = set(lines) | set(names)
         final = {k: v for k, v in results.items() if k in keep}
         final.update(kept)
         return final
 
-    def _translate_plain(self, lines: list[str]) -> dict[str, str]:
+    def _translate_plain(self, lines: list[str], start_idx: int = 0, allow_retry: bool = True) -> dict[str, str]:
         results: dict[str, str] = {}
         if not lines:
             return results
         t0 = time.perf_counter()
         srcs = [resolve_plural(line) for line in lines]
-        prepared = [self._protect(src) for src in srcs]
+        prepared = [self._protect(src, start_idx=start_idx) for src in srcs]
         model_idx = [i for i, (p, _) in enumerate(prepared)
                      if re.search(r"[A-Za-z]", re.sub(r"QZ\d+QZ", "", p))]
         t1 = time.perf_counter()
@@ -1696,15 +1726,16 @@ class Engine:
         outs = [p for p, _ in prepared]
         for i, out in zip(model_idx, model_outs):
             outs[i] = out
+        retry_lines: list[str] = []
         for line, src, (prot, restore), out in zip(lines, srcs, prepared, outs):
-            if (not out.strip() or not all(ph in out for ph in restore)
+            if (not out.strip() or not all(out.count(ph) == 1 for ph in restore)
                     or out.count("%%") < prot.count("%%")):
-                results[line] = line
+                if allow_retry and restore:
+                    retry_lines.append(line)
                 continue
             for ph, original in restore.items():
                 out = out.replace(ph, original)
             if len(src.split()) <= INVENTED_WORDS and invented_piece(src, out):
-                results[line] = line
                 continue
             if out.endswith(".") and not out.endswith("..") and not line.rstrip().endswith(END_PUNCT):
                 out = out[:-1]
@@ -1713,6 +1744,9 @@ class Engine:
                 mode = getattr(self, "char_mode", "smart")
                 out = fix_turkish_chars(out, mode)
             results[line] = out
+        if retry_lines:
+            # Retry once with non-zero placeholder indices (e.g. QZ10QZ) if model corrupted QZ00QZ.
+            results.update(self._translate_plain(retry_lines, start_idx=10, allow_retry=False))
         return results
 
 

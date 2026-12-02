@@ -880,6 +880,126 @@ def test_legacy_proxy_ownership() -> None:
     print("[PASS] 18. Legacy proxy cleanup preserves third-party DLLs and removes verified GW2-TR proxies")
 
 
+def test_placeholder_retry_and_partial_english_purge() -> None:
+    line_315900 = "Mordremoth has already claimed too many victims. Do you think the Pale Tree will recover?"
+
+    class MockTranslator:
+        def translate(self, batch: list[str]) -> list[str]:
+            out = []
+            for s in batch:
+                if "QZ00QZ" in s and "victims" in s:
+                    # Simulate OPUS-MT corrupting QZ00QZ -> QZOQZ on first pass
+                    out.append(s.replace("QZ00QZ", "QZOQZ"))
+                elif "QZ10QZ" in s and "victims" in s:
+                    out.append("QZ10QZ çoktan fazlasıyla can aldı.")
+                elif "QZ00QZ" in s and "recover" in s:
+                    out.append("Sence QZ00QZ iyileşecek mi?")
+                else:
+                    out.append(s)
+            return out
+
+    g = lt.Glossary()
+    g.terms = [("Mordremoth", "Mordremoth"), ("Pale Tree", "Pale Tree")]
+    eng = lt.Engine(MockTranslator(), g)
+    eng.char_mode = "off"
+
+    # 1. _protect uses zero-padded QZ00QZ
+    prot, restore = eng._protect("Mordremoth has already claimed too many victims.")
+    assert prot.startswith("QZ00QZ "), f"Expected QZ00QZ prefix, got {prot!r}"
+    assert restore == {"QZ00QZ": "Mordremoth"}
+
+    # 2. Corrupted QZ00QZ -> QZOQZ triggers single retry with QZ10QZ and translates both sentences
+    res = eng._translate_lines([line_315900])
+    assert res[line_315900] == "Mordremoth çoktan fazlasıyla can aldı. Sence Pale Tree iyileşecek mi?", res
+
+    # 3. _partial_english catches old poisoned 315900 row, ignores valid translations & recipes
+    poisoned = "Mordremoth has already claimed too many victims. Sence Pale Tree iyileşecek mi?"
+    assert eng._partial_english(line_315900, poisoned) is True
+    assert eng._partial_english(line_315900, res[line_315900]) is False
+    assert eng._partial_english("Recipe: Superior Sigil of Force", "Tarif: Superior Sigil of Force") is False
+
+    # 4. Persistent placeholder failure & duplicate token do not poison results/cache
+    class AlwaysCorruptTranslator:
+        def translate(self, batch: list[str]) -> list[str]:
+            return [s.replace("QZ00QZ", "QZOQZ").replace("QZ10QZ", "QZ10QZ QZ10QZ") for s in batch]
+
+    eng2 = lt.Engine(AlwaysCorruptTranslator(), g)
+    assert line_315900 not in eng2._translate_lines([line_315900])
+
+    # 5. Dispatcher sends Channel.cancel (KIND_CANCEL=1) for given_up lines instead of KIND_TEXT English fallback
+    import lt_module
+    sent_frames = []
+
+    class DummyChannel:
+        def send(self, msgs):
+            sent_frames.extend(msgs)
+
+    eng2.given_up.add(line_315900)
+    from types import SimpleNamespace
+    disp = lt_module.Dispatcher(eng2, SimpleNamespace(show_keys=None, char_mode="off", withdraw=lambda *a: None, ids_ok=lambda *a: None), None, DummyChannel())
+    out_rows = []
+    assert disp._try(315900, 999, line_315900, out_rows) is False
+    disp._send(out_rows)
+    assert len(sent_frames) == 1 and sent_frames[0][0] == lt_module.KIND_CANCEL
+
+    # 6. sync_glossary keeps protect < 11 and JSONL intact when SQLite purge fails (database is locked), then purges on retry
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        gl_path = tmp_path / "glossary_tr.json"
+        gl_path.write_text('{"exact": {}, "terms": {"Mordremoth": "Mordremoth", "Pale Tree": "Pale Tree"}}', encoding="utf-8")
+        cache_path = tmp_path / "cache_tr.jsonl"
+        snap_path = tmp_path / "cache_tr.glossary.json"
+        single_en = "Speak with the scout right now."
+        kept_item = "Superior Sigil of Force"
+        cache_path.write_text(
+            "\n".join([
+                json.dumps({"s": line_315900, "t": poisoned}),
+                json.dumps({"s": single_en, "t": single_en}),
+                json.dumps({"s": kept_item, "t": kept_item}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        snap_path.write_text(
+            json.dumps({"terms": {"Mordremoth": "Mordremoth", "Pale Tree": "Pale Tree"}, "exact": {}, "protect": 10, "char_mode": "smart"}),
+            encoding="utf-8",
+        )
+
+        class LockableEngine(lt.Engine):
+            def __init__(self, *a, locked: bool = True, **kw):
+                self.locked = locked
+                self.purged_db = set()
+                self.purged_lines = set()
+                super().__init__(*a, **kw)
+
+            def _purge_addon_db(self, texts: set[str]) -> bool:
+                if self.locked:
+                    return False
+                self.purged_db.update(texts)
+                return True
+
+            def _purge_addon_lines(self, lines: set[str]) -> bool:
+                if self.locked:
+                    return False
+                self.purged_lines.update(lines)
+                return True
+
+        g_sync = lt.Glossary()
+        g_sync.load_file(gl_path)
+        e_lock = LockableEngine(MockTranslator(), g_sync, cache_path=cache_path, locked=True)
+        assert json.loads(snap_path.read_text(encoding="utf-8"))["protect"] == 10
+        assert line_315900 in cache_path.read_text(encoding="utf-8")
+
+        e_unlock = LockableEngine(MockTranslator(), g_sync, cache_path=cache_path, locked=False)
+        assert json.loads(snap_path.read_text(encoding="utf-8"))["protect"] == lt.PROTECT_VERSION
+        assert poisoned in e_unlock.purged_db
+        assert single_en in e_unlock.purged_lines
+        assert kept_item not in e_unlock.purged_lines
+        assert kept_item in cache_path.read_text(encoding="utf-8")
+        assert line_315900 not in cache_path.read_text(encoding="utf-8")
+
+    print("[PASS] 19. Placeholder QZ00QZ/retry, Channel.cancel, SQLite lock-safe purge (315900 regression)")
+
+
 if __name__ == "__main__":
     test_turkish_only_and_case()
     test_font_injector_6_char_fallback()
@@ -897,4 +1017,5 @@ if __name__ == "__main__":
     test_fresh_config_empty_patch_guard_and_corrupt_json_backup()
     test_settings_toml_table_merge_and_addon_reenable()
     test_legacy_proxy_ownership()
-    print("\nALL 16 TEST SUITES (18 CHECKS) PASSED SUCCESSFULLY!")
+    test_placeholder_retry_and_partial_english_purge()
+    print("\nALL 17 TEST SUITES (19 CHECKS) PASSED SUCCESSFULLY!")

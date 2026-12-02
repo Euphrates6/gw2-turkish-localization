@@ -214,10 +214,10 @@ class StderrHandler(logging.Handler):
 # Glossary cleanup on the addon's cache.db
 # --------------------------------------------------------------------------- #
 class ModuleEngine(lt.Engine):
-    def _purge_addon_db(self, texts: set[str]) -> None:
+    def _purge_addon_db(self, texts: set[str]) -> bool:
         texts = {t for t in texts if len(t.strip()) >= 3}
         if not texts:
-            return
+            return True
 
         def find(con: sqlite3.Connection) -> set[int]:
             doomed: set[int] = set()
@@ -227,23 +227,23 @@ class ModuleEngine(lt.Engine):
                     (CACHE_KEY, t)))
             return doomed
 
-        self._forget(find, "glossary changed")
+        return self._forget(find, "glossary changed")
 
-    def _purge_addon_lines(self, lines: set[str]) -> None:
+    def _purge_addon_lines(self, lines: set[str]) -> bool:
         if not lines:
-            return
+            return True
 
         def find(con: sqlite3.Connection) -> set[int]:
             return {k for k, text in con.execute(
                         "SELECT id, text FROM translations WHERE cache_key = ?", (CACHE_KEY,))
                     if any(line in lines for line in untagged(k, text).split("\n"))}
 
-        self._forget(find, "left in English or with invented text, translated again")
+        return self._forget(find, "left in English or with invented text, translated again")
 
-    def _forget(self, find, why: str) -> None:
+    def _forget(self, find, why: str) -> bool:
         db = self.addon_db
         if not has_table(db):
-            return
+            return True
         try:
             con = sqlite3.connect(str(db), timeout=10)
             try:
@@ -259,8 +259,10 @@ class ModuleEngine(lt.Engine):
                 con.close()
             log.info("cache.db: %d old translations removed (%s; asked again at next game start)",
                      len(doomed), why)
+            return True
         except Exception as exc:  # noqa: BLE001
             log.warning("cannot clean %s: %s", db, exc)
+            return False
 
 
 # --------------------------------------------------------------------------- #
@@ -408,13 +410,16 @@ class Dispatcher:
             e.queue.append(line)
 
     def _try(self, key: int, src_hash: int, text: str,
-             out: list[tuple[int, int, str, str]]) -> bool:
+             out: list[tuple[int, int, str, str | None]]) -> bool:
         lines = text.split("\n")
         missing = {line for line in lines if not self._ready(line)}
         if not missing:
             self.pending.pop(key, None)
             self.missing.pop(key, None)
             started = self.arrived.pop(key, None)
+            if any(line in self.engine.given_up for line in lines):
+                out.append((key, src_hash, text, None))
+                return False
             if started is None:
                 self.stats.counts["cache"] += 1
             else:
@@ -511,9 +516,14 @@ class Dispatcher:
         self.channel.send(msgs)
         return len(msgs)
 
-    def _send(self, out: list[tuple[int, int, str, str]]) -> None:
+    def _send(self, out: list[tuple[int, int, str, str | None]]) -> None:
         msgs = []
+        answered_rows = []
         for key, h, en, tr_text in out:
+            if tr_text is None:
+                msgs.append(Channel.cancel(key))
+                continue
+            answered_rows.append((key, h, en, tr_text))
             display_tr = shown_text(key, tr_text, self.show_keys, self.char_mode)
             try:
                 msgs.append(Channel.text(key, h, display_tr))
@@ -522,16 +532,16 @@ class Dispatcher:
         self.channel.send(msgs)
         self.stats.sends += 1
         before = self.answered
-        self.answered += len(out)
+        self.answered += len(answered_rows)
         if before // 1000 != self.answered // 1000:
             log.info("%d texts answered, %d waiting for the model, %d lines in queue",
                      self.answered, len(self.pending), len(self.engine.queue))
-        if self.keymap and not self.ids.failed:
+        if self.keymap and not self.ids.failed and answered_rows:
             try:
                 # map_tr.db always stores authentic Turkish (tr_text) so switching Font Injector ON
                 # can restore full Turkish characters without re-translating!
-                self.keymap.save(map_rows(out, self.suggested))
-                self.keymap.learn_english([(k, en) for k, _h, en, _tr in out if k in self.suggested])
+                self.keymap.save(map_rows(answered_rows, self.suggested))
+                self.keymap.learn_english([(k, en) for k, _h, en, _tr in answered_rows if k in self.suggested])
             except Exception as exc:  # noqa: BLE001
                 log.debug("map save failed: %s", exc)
         self.suggested.difference_update(k for k, _h, _en, _tr in out)

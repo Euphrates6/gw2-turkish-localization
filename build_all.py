@@ -185,7 +185,7 @@ def assemble_release(*, reuse_from: Path | None = None, reuse_font: bool = False
 
     copies = [
         (ROOT / "dist" / "GW2_TR_Hub.zip", rel_dir / "GW2_TR_Hub.zip"),
-        (_pick("Local_Translator_TR.exe", ROOT / "dist" / "Local_Translator_TR.exe"), rel_dir / "Local_Translator_TR.exe"),
+        (ROOT / "dist" / "Local_Translator_TR.exe", rel_dir / "Local_Translator_TR.exe"),
         (font_dll, rel_dir / "turkish_font.dll"),
         (_pick("d3d11.dll", ROOT / "assets" / "d3d11.dll"), rel_dir / "d3d11.dll"),
         (_pick("text_translator.dll", ROOT / "assets" / "addons" / "text_translator.dll"), rel_dir / "text_translator.dll"),
@@ -238,8 +238,7 @@ def main() -> int:
             build_font_injector_dll()
         if args.legacy_proxy:
             build_legacy_proxy_dll()
-        if args.reuse_from is None or not (args.reuse_from / "Local_Translator_TR.exe").is_file():
-            build_local_translator_exe()
+        build_local_translator_exe()
 
     build_hub_exe(bundle_assets=args.bundled)
 
