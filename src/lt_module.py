@@ -403,11 +403,23 @@ class Dispatcher:
                 or e.glossary.lookup(line, keep_items=e.keep_items_english) is not None
                 or not lt.Engine._needs_translation(line))
 
+    @staticmethod
+    def _is_priority_dialogue(line: str) -> bool:
+        s = line.strip()
+        if not s or len(s) > 260:
+            return False
+        if s.startswith(("Recipe:", "+", "-", "•")):
+            return False
+        return s.endswith((".", "!", "?", '"', "'", "…", ")")) and len(s.split()) >= 3
+
     def _enqueue(self, line: str) -> None:
         e = self.engine
         if line not in e.queued:
             e.queued.add(line)
-            e.queue.append(line)
+            if hasattr(e, "priority_queue") and self._is_priority_dialogue(line):
+                e.priority_queue.append(line)
+            else:
+                e.queue.append(line)
 
     def _try(self, key: int, src_hash: int, text: str,
              out: list[tuple[int, int, str, str | None]]) -> bool:

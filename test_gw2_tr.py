@@ -1171,6 +1171,26 @@ def test_dialogue_refresh_manifest_required_and_uninstall() -> None:
         eng_rt2 = lt.Engine(LeakTranslator(), g_rt, cache_path=cache_p, keep_items_english=False)
         assert "Superior Sigil of Force" not in eng_rt2.cache
 
+        # 4. Dispatcher routes short spoken dialogue into priority_queue ahead of background UI queue
+        import lt_module
+        from types import SimpleNamespace
+
+        class DummyChannel2:
+            def send(self, msgs):
+                pass
+
+        disp_q = lt_module.Dispatcher(
+            eng_rt2,
+            SimpleNamespace(show_keys=None, char_mode="off", withdraw=lambda *a: None, ids_ok=lambda *a: None),
+            None,
+            DummyChannel2(),
+        )
+        disp_q._enqueue("Heavy UI tooltip block without sentence ending")
+        disp_q._enqueue("I saw a human and a norn. One of them could be entertaining.")
+        assert len(eng_rt2.priority_queue) == 1
+        assert "I saw a human" in eng_rt2.priority_queue[0]
+        assert len(eng_rt2.queue) == 1
+
     print("[PASS] 20. Dialogue Refresh, safe uninstall, 6-comp verify_release & Engine resilience")
 
 

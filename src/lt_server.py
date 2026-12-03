@@ -1378,6 +1378,7 @@ def ensure_model(model_dir: Path, data_dir: Path, url: str) -> None:
 
 class Engine:
     BATCH = 24
+    PRIORITY_BATCH = 4
     MAX_FAILURES = 2
 
     def __init__(self, translator, glossary: Glossary, cache_path: Path | None = None,
@@ -1389,6 +1390,7 @@ class Engine:
         self.load_failed: bool = False
         self.cache: dict[str, str] = {}
         self.queue: deque[str] = deque()
+        self.priority_queue: deque[str] = deque()
         self.queued: set[str] = set()
         self.cv = threading.Condition()
         self.cache_path = cache_path
@@ -1613,9 +1615,14 @@ class Engine:
     def _work(self) -> None:
         while True:
             with self.cv:
-                while not self.queue or (self.translator is None and not self.load_failed):
+                while (not self.queue and not self.priority_queue) or (self.translator is None and not self.load_failed):
                     self.cv.wait(1.0)
-                batch = [self.queue.popleft() for _ in range(min(self.BATCH, len(self.queue)))]
+                if self.priority_queue:
+                    from_priority = True
+                    batch = [self.priority_queue.popleft() for _ in range(min(self.PRIORITY_BATCH, len(self.priority_queue)))]
+                else:
+                    from_priority = False
+                    batch = [self.queue.popleft() for _ in range(min(self.BATCH, len(self.queue)))]
                 gen = self.gen
                 failed_load = self.translator is None and self.load_failed
             if failed_load:
@@ -1634,7 +1641,8 @@ class Engine:
                 results = None
             with self.cv:
                 if gen != self.gen:
-                    self.queue.extendleft(reversed(batch))
+                    target_q = self.priority_queue if from_priority else self.queue
+                    target_q.extendleft(reversed(batch))
                     self.cv.notify_all()
                     continue
                 if results is None:

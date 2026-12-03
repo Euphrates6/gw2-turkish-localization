@@ -100,13 +100,6 @@ static bool SafeReadWideString(const wchar_t* w, std::wstring& out, size_t maxCh
     return !out.empty();
 }
 
-static bool HasStringIdTag(const std::wstring& w) {
-    for (wchar_t ch : w) {
-        if (static_cast<uint16_t>(ch) == 0x8109) return true;
-    }
-    return false;
-}
-
 static void* GetOwnerFromMsg(void* msg) {
     if (!IsReadable(msg, 0x10)) return nullptr;
     void* const* slot = *reinterpret_cast<void* const* const*>(reinterpret_cast<const uint8_t*>(msg) + 0x08);
@@ -215,7 +208,9 @@ struct PendingChatEntry {
 };
 
 static constexpr size_t MAX_PENDING = 128;
-static constexpr uint64_t MAX_AGE_MS = 4000;
+static constexpr uint64_t MAX_AGE_MS = 4500;
+static constexpr uint64_t kRetryStagesMs[] = {250, 800, 1800, 3200};
+static constexpr int kRetryStageCount = static_cast<int>(sizeof(kRetryStagesMs) / sizeof(kRetryStagesMs[0]));
 
 static std::mutex g_PendingMtx;
 static std::vector<PendingBubble> g_PendingBubbles;
@@ -266,7 +261,7 @@ static void __fastcall Hook_BubbleSetData(void* bubble, void* bubbleData) {
     const wchar_t* coded = *reinterpret_cast<const wchar_t* const*>(reinterpret_cast<const uint8_t*>(bubbleData) + 0x18);
 
     std::wstring codedCopy;
-    if (!SafeReadWideString(coded, codedCopy) || !HasStringIdTag(codedCopy)) return;
+    if (!SafeReadWideString(coded, codedCopy) || codedCopy.empty()) return;
 
     uint32_t frameId = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(bubble) + 0x18);
     uint32_t initialChildId = (frameId != 0 && g_IsFrameValid && g_GetChildFrame && g_IsFrameValid(frameId))
@@ -294,7 +289,7 @@ static void __fastcall Hook_ChatEntrySetMsg(void* entry, void* chatMsg) {
 
     const wchar_t* coded = *reinterpret_cast<const wchar_t* const*>(reinterpret_cast<const uint8_t*>(chatMsg) + 0x10);
     std::wstring codedCopy;
-    if (!SafeReadWideString(coded, codedCopy) || !HasStringIdTag(codedCopy)) return;
+    if (!SafeReadWideString(coded, codedCopy) || codedCopy.empty()) return;
 
     PendingChatEntry item{};
     item.ownerPtr = entry;
@@ -313,7 +308,7 @@ static int64_t __fastcall Hook_BubbleHandler(void* msg, void* params, void* extr
     uint32_t msgId = IsReadable(msg, 0x10)
         ? *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(msg) + 0x04)
         : 0;
-    void* owner = (msgId == 14 || msgId == 1) ? GetOwnerFromMsg(msg) : nullptr;
+    void* owner = GetOwnerFromMsg(msg);
 
     // Invalidate BEFORE calling original destroy handler so nothing races teardown.
     if (msgId == 14) {
@@ -322,7 +317,10 @@ static int64_t __fastcall Hook_BubbleHandler(void* msg, void* params, void* extr
 
     int64_t ret = g_OrigBubbleHandler ? g_OrigBubbleHandler(msg, params, extra) : 0;
     if (!cb.active || g_Unloading.load(std::memory_order_acquire) || t_InReapply) return ret;
-    if (msgId != 1 || !owner || !g_IsFrameValid || !g_GetChildFrame || !g_SetFrameCodedText) return ret;
+    if (msgId == 14 || msgId == 4 || msgId == 5 || !owner ||
+        !g_IsFrameValid || !g_GetChildFrame || !g_SetFrameCodedText) {
+        return ret;
+    }
 
     uint64_t now = GetTickCount64();
     std::wstring textToApply;
@@ -337,13 +335,10 @@ static int64_t __fastcall Hook_BubbleHandler(void* msg, void* params, void* extr
                 continue;
             }
             if (it->ownerPtr == owner) {
-                if (it->stage == 0 && elapsed >= 250) {
-                    it->stage = 1;
-                    expectedGen = it->gen;
-                    expectedChildId = it->initialChildId;
-                    textToApply = it->codedText;
-                } else if (it->stage == 1 && elapsed >= 800) {
-                    it->stage = 2;
+                if (it->stage < kRetryStageCount && elapsed >= kRetryStagesMs[it->stage]) {
+                    while (it->stage < kRetryStageCount && elapsed >= kRetryStagesMs[it->stage]) {
+                        ++it->stage;
+                    }
                     expectedGen = it->gen;
                     expectedChildId = it->initialChildId;
                     textToApply = it->codedText;
@@ -364,7 +359,9 @@ static int64_t __fastcall Hook_BubbleHandler(void* msg, void* params, void* extr
     if (expectedChildId != 0 && childId != expectedChildId) return ret;
     if (!IsBubbleGenCurrent(owner, expectedGen)) return ret;
 
+    // Toggle coded buffer via L" " so CtlText (0x14104bea0) does not short-circuit on identical UTF-16 input.
     ReapplyGuard guard;
+    g_SetFrameCodedText(childId, L" ");
     g_SetFrameCodedText(childId, textToApply.c_str());
     return ret;
 }
@@ -399,12 +396,10 @@ static int64_t __fastcall Hook_ChatEntryHandler(void* msg, void* params, void* e
                 continue;
             }
             if (it->ownerPtr == owner) {
-                if (it->stage == 0 && elapsed >= 250) {
-                    it->stage = 1;
-                    expectedGen = it->gen;
-                    msgCopy = it->msgBuf;
-                } else if (it->stage == 1 && elapsed >= 800) {
-                    it->stage = 2;
+                if (it->stage < kRetryStageCount && elapsed >= kRetryStagesMs[it->stage]) {
+                    while (it->stage < kRetryStageCount && elapsed >= kRetryStagesMs[it->stage]) {
+                        ++it->stage;
+                    }
                     expectedGen = it->gen;
                     msgCopy = it->msgBuf;
                 }
