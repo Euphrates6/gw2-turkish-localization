@@ -531,28 +531,8 @@ static void AddonLoad(AddonAPI_t* aApi) {
         logMsg(LOGL_WARNING, "Speech bubble group disabled (signature mismatch or hook error).");
     }
 
-    bool chatOk = false;
-    uintptr_t aChatH = FindUniquePattern(textStart, textSize, patChatEntryHandlerIn, maskChatEntryHandlerIn, sizeof(patChatEntryHandlerIn));
-    uintptr_t aChatSet = FindUniquePattern(textStart, textSize, patChatEntrySetMsg, maskChatEntrySetMsg, sizeof(patChatEntrySetMsg));
-    if (aChatH && aChatSet) {
-        std::vector<void*> grp;
-        if (InstallHook(aChatH, reinterpret_cast<void*>(&Hook_ChatEntryHandler), reinterpret_cast<void**>(&g_OrigChatEntryHandler))) {
-            grp.push_back(reinterpret_cast<void*>(aChatH));
-            if (InstallHook(aChatSet, reinterpret_cast<void*>(&Hook_ChatEntrySetMsg), reinterpret_cast<void**>(&g_OrigChatEntrySetMsg))) {
-                chatOk = true;
-            } else {
-                RollbackHooks(grp);
-                g_OrigChatEntryHandler = nullptr;
-                g_HookedTargets.pop_back();
-            }
-        }
-    }
-    if (!chatOk) {
-        logMsg(LOGL_WARNING, "ChatLog group disabled (signature mismatch or hook error).");
-    }
-
-    if (bubbleOk || chatOk) {
-        logMsg(LOGL_INFO, "Active (owner-scoped speech bubble + chatbox NPC refresh).");
+    if (bubbleOk) {
+        logMsg(LOGL_INFO, "Active (owner-scoped speech bubble refresh).");
     }
 }
 
